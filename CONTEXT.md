@@ -54,6 +54,11 @@ docker compose down                   # add -v to wipe data
   `org.testcontainers.postgresql.PostgreSQLContainer`, non-generic). Take image tags from
   `ComposeImages.of("<service>")` so tests run the same images as `docker-compose.yml`. Share one container per spec.
 - Malformed data goes to dead-letter/quarantine; never retry forever, never crash the pipeline.
+- Pipeline = `DagDefinition` (persisted: names, deps, `maxRetries`; no lambdas) + handlers (in-process, looked up
+  by (dag, task)). Scheduler/API use only `DagDefinition`. Pipelines are code-defined and synced to Postgres;
+  no lambda upload. S2 hashes `DagDefinition.canonicalForm()` for per-run versioning.
+- `maxRetries` = retries after the first attempt (attempts = 1 + `maxRetries`), default 0, non-negative.
+- Handlers receive `TaskContext(dagName, taskName)`; S4 adds attempt + fencing token. Missing handler = fail/quarantine.
 
 ## State machines
 ```

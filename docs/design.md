@@ -237,7 +237,7 @@ The core is the complete project; stretch goals are extensions, not prerequisite
 
 ## 14. Resolved Design Decisions
 
-- **DAG definition syntax: Kotlin DSL** (type-safe builder), not YAML. Pipelines are authored by the developer, so YAML's main advantage (non-programmer editing) doesn't apply, while the DSL gives compile-time safety and avoids building a separate parser/validation layer:
+- **DAG definition syntax: Kotlin DSL** (type-safe builder), not YAML. Pipelines are authored by the developer, so YAML's main advantage (non-programmer editing) doesn't apply, while the DSL gives a type-safe builder and avoids building a separate parser/validation layer. Dependency names are strings, so structure (unknown dependencies, duplicate names, cycles) is validated when the pipeline is built at startup, not at compile time:
 ```kotlin
 val pipeline = dag("data-pipeline") {
     task("ingest-weather") { maxRetries = 3; execute { WeatherIngestor.run() } }
