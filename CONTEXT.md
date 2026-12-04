@@ -1,6 +1,6 @@
 # CONTEXT.md: Baton (baton-fencepost-orchestrator)
 
-Read this first, every session. Spec: the design doc (§ refs below). Current state: `PROGRESS.md`.
+Read this first, every session. Spec: `docs/design.md` (§ refs below). Current state: `PROGRESS.md`.
 
 ## What this is
 Baton is a minimal distributed task-orchestration engine in Kotlin/Spring Boot, built around one hard problem:
@@ -50,6 +50,9 @@ docker compose down                   # add -v to wipe data
 - Every task-result write carries its fencing token; storage rejects a token lower than the highest accepted
   for that task. Fencing rejects stale writes; upserts prevent duplicate writes. Two mechanisms, two problems.
 - Each resilience mechanism gets a chaos test (e.g. kill a worker mid-task: another reclaims, no duplicate writes).
+- Integration tests use Testcontainers 2 APIs (artifacts prefixed `testcontainers-`; e.g.
+  `org.testcontainers.postgresql.PostgreSQLContainer`, non-generic). Take image tags from
+  `ComposeImages.of("<service>")` so tests run the same images as `docker-compose.yml`. Share one container per spec.
 - Malformed data goes to dead-letter/quarantine; never retry forever, never crash the pipeline.
 
 ## State machines
@@ -75,5 +78,7 @@ Lease:         ACTIVE -(heartbeat on time)-> ACTIVE
 ## Workflow rules
 - Never claim tests pass without seeing real output. If a command was not run, say so.
 - Plan before code. One slice per session. Stay in scope: park extras in `PROGRESS.md` under "Later".
+- Follow the slice's test mode in `PROGRESS.md` (Tests-led, Alongside, Red-green; S5 writes the chaos test first).
+- Commit to `main` only when `./gradlew check` is green. Milestone reviews and `phaseN-done` tags are listed in `PROGRESS.md`.
 - Anything decided that the design doc does not cover goes in `PROGRESS.md` under "Decisions not in the design doc".
 - Return packet at the end of every session: full file paths (from repo root) + deleted files + commit message.
