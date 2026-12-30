@@ -16,12 +16,15 @@ and one Redis. Do not call it "microservices".
 
 ## Tech stack
 JDK 21, Kotlin 2.3.10, Spring Boot 4.1.2, Gradle 9 (Kotlin DSL), Postgres via TimescaleDB, Redis Streams
-(consumer groups: `XREADGROUP` + `XCLAIM`), jOOQ or plain JDBC (lease/claim), Spring Data JPA (CRUD),
+(consumer groups: `XREADGROUP` + `XCLAIM`), plain JDBC in `core` (jOOQ optional for lease/claim in S4), Flyway
+(schema migrations), Spring Data JPA (users/roles in `api` only, S7),
 Kotest 6 + Testcontainers 2 (real Postgres/Redis, no mocks), GitHub Actions, Docker Compose.
 Roles: `ADMIN` (DAGs, users), `OPERATOR` (trigger/retry/cancel), `VIEWER` (read-only); self-issued JWT.
 
 ## Modules (one Gradle multi-module repo)
-- `core`: entities, DB access, leasing/fencing logic, DAG model + Kotlin DSL (§14). Library, not an app.
+- `core`: DAG model + Kotlin DSL (§14), state-machine rules, persistence, leasing/fencing logic. Library, not an app.
+  `dev.baton.core.dag` is pure Kotlin (no Spring/JDBC/Flyway imports); `dev.baton.core.persistence` is plain JDBC and
+  depends on `dag`, never the reverse. `core` has no Spring dependency.
 - `api`: control plane. JWT auth, RBAC, DAG registration, status/data endpoints, audit log.
 - `scheduler`: finds ready tasks (deps satisfied) and pushes task IDs to Redis. Single instance in core scope.
 - `worker`: claims tasks from the Redis consumer group, executes, writes results to Postgres. Horizontally scalable.
@@ -30,7 +33,7 @@ Entry points follow `dev.baton.<module>.<Module>ApplicationKt` (bootJar `mainCla
 
 ## Commands
 ```
-./gradlew check                       # THE GATE: compile + all tests
+./gradlew check                       # THE GATE: compile + all tests (integration tests need Docker running)
 ./gradlew build                       # check + assemble
 ./gradlew :core:test                  # single module
 cp .env.example .env                  # first time only
@@ -42,8 +45,11 @@ docker compose down                   # add -v to wipe data
 ```
 
 ## Conventions (non-negotiable)
-- jOOQ/plain JDBC for lease/claim queries (`SELECT ... FOR UPDATE SKIP LOCKED` style); Spring Data JPA for CRUD
-  only (DAG definitions, users/roles). (DD-5)
+- Persistence in `core` is plain JDBC: DAG definitions, runs, guarded state transitions, and lease/claim queries
+  (`SELECT ... FOR UPDATE SKIP LOCKED` style). Spring Data JPA is for users/roles in the `api` module (S7) only.
+  (DD-5, narrowed in S2.)
+- Schema changes are Flyway migrations in `core/src/main/resources/db/migration` (`V<n>__name.sql`). Never edit a
+  migration that has been committed; add the next one. States are `text` + CHECK; every timestamp is `timestamptz`.
 - All expiry comparisons use Postgres `NOW()`, never a local clock. (split-brain / clock skew)
 - Every task's real write is an UPSERT on a natural key: ingest `(source, timestamp)`, store
   `(source, metric, timestamp)`; transform is a pure function.
@@ -56,7 +62,7 @@ docker compose down                   # add -v to wipe data
 - Malformed data goes to dead-letter/quarantine; never retry forever, never crash the pipeline.
 - Pipeline = `DagDefinition` (persisted: names, deps, `maxRetries`; no lambdas) + handlers (in-process, looked up
   by (dag, task)). Scheduler/API use only `DagDefinition`. Pipelines are code-defined and synced to Postgres;
-  no lambda upload. S2 hashes `DagDefinition.canonicalForm()` for per-run versioning.
+  no lambda upload. Each stored version is identified by the SHA-256 of `DagDefinition.canonicalForm()`; runs pin a version.
 - `maxRetries` = retries after the first attempt (attempts = 1 + `maxRetries`), default 0, non-negative.
 - Handlers receive `TaskContext(dagName, taskName)`; S4 adds attempt + fencing token. Missing handler = fail/quarantine.
 
@@ -69,10 +75,14 @@ DAG run:       CREATED -> RUNNING -> SUCCEEDED
                                   -> FAILED            (a task exhausted its retries)
                                   -> PARTIALLY_FAILED  (some branches succeeded, others didn't)
                                   -> CANCELLED         (OPERATOR cancels manually)
+               CREATED -> CANCELLED                    (added in S2)
 Lease:         ACTIVE -(heartbeat on time)-> ACTIVE
                ACTIVE -(heartbeat missed past timeout)-> EXPIRED -> RECLAIMED by a different worker
                Each grant carries a monotonically increasing fencing token (zombie worker defence).
 ```
+Rules live in `dev.baton.core.dag` (`TaskTransitions`, `RunTransitions`, `RunOutcome`). Run FAILED vs
+PARTIALLY_FAILED: settled with a dead-lettered task, and PARTIALLY_FAILED only if some SUCCEEDED task is not upstream
+of any dead-lettered task. A PENDING task downstream of a dead-lettered one is "blocked" and does not hold the run open.
 
 ## Out of scope (state in README as a deliberate boundary)
 - Airflow/Temporal/Dagster feature parity: backfills, dynamic task mapping, SLA alerting, complex trigger rules.

@@ -3,6 +3,11 @@ plugins {
 }
 
 dependencies {
+    // Persistence (S2): plain JDBC plus Flyway. No Spring, JPA or jOOQ in :core (DD-5 narrowing).
+    // Versions come from the Spring Boot BOM applied by the root build.
+    implementation("org.flywaydb:flyway-core")
+    runtimeOnly("org.flywaydb:flyway-database-postgresql") // Flyway 10+ ships Postgres support as a separate module
+
     // Kotest
     testImplementation(platform("io.kotest:kotest-bom:6.2.3"))
     testImplementation("io.kotest:kotest-runner-junit5")
@@ -14,9 +19,10 @@ dependencies {
     testImplementation("org.testcontainers:testcontainers")
     testImplementation("org.testcontainers:testcontainers-postgresql")
 
-    // Clients used only by the infrastructure smoke tests (versions from the Boot BOM).
+    // Clients used by the integration tests (versions from the Boot BOM).
     testRuntimeOnly("org.postgresql:postgresql")
     testImplementation("redis.clients:jedis")
+    testImplementation("com.zaxxer:HikariCP") // connection pools for the persistence specs
 
     // Gradle 9 requires the JUnit Platform launcher to be declared explicitly.
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")

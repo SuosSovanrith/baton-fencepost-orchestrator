@@ -55,7 +55,7 @@ Build a minimal distributed task-orchestration engine, then run a real multi-sou
 | **Kotlin + Spring Boot** | Industry-standard JVM stack. Kotlin's type system enables a type-safe DAG-definition DSL (Section 14), and Spring provides mature security, persistence, and testing support. |
 | **Postgres** (core state store) | Provides `SELECT ... FOR UPDATE SKIP LOCKED`-style concurrency primitives needed for leasing and claiming. |
 | **jOOQ or plain JDBC** (leasing/claiming queries) | JPA makes fine-grained locking queries awkward; the concurrency-sensitive core deserves raw SQL control (DD-5). |
-| **Spring Data JPA** (simple CRUD) | Appropriate for less concurrency-sensitive parts: DAG definitions, user/role management. |
+| **Spring Data JPA** (simple CRUD) | Appropriate for less concurrency-sensitive parts: DAG definitions, users/roles CRUD in the `api` module (S7); `core` persistence is plain JDBC (DD-5). |
 | **Redis Streams** (queue/coordination) | The consumer-group model (`XREADGROUP` + `XCLAIM`) maps directly onto the claim/reclaim pattern needed for crash recovery, without the weight of a broker like Kafka. |
 | **TimescaleDB** (pipeline data) | Postgres extension suited to time-series-shaped data; reuses Postgres tooling. |
 | **Kotest + Testcontainers** | Kotlin-native testing; Testcontainers provides real Postgres/Redis in integration tests instead of mocks, which is necessary to test concurrency and timing behavior honestly. |
@@ -142,12 +142,11 @@ Each entry: **Decision → Context → Rationale → Alternatives considered →
   - **Testing:** requires multiple scheduler replicas in Compose and a chaos test that kills the leader and asserts takeover within a bounded time, reusing the worker crash-recovery test methodology.
 - **Trade-offs accepted:** the core scope ships with a single plain scheduler; adding election later carries a small retrofit cost, accepted because it isn't required for the core goals.
 
-### DD-5: Persistence split: jOOQ/JDBC for concurrency-sensitive queries, JPA for CRUD
+### DD-5: Persistence split: plain JDBC in `core`, JPA only for users/roles in `api`
 
-- **Context:** the leasing/claiming logic needs fine-grained control (`SELECT ... FOR UPDATE SKIP LOCKED`-style queries) that JPA makes awkward and unpredictable.
-- **Decision:** jOOQ or plain JDBC for leasing/claiming paths; Spring Data JPA for CRUD-shaped parts (DAG definitions, users/roles).
-- **Rationale:** the right tool for each part of one codebase, split deliberately by where precise SQL control matters for correctness under concurrency.
-
+- **Context:** the leasing/claiming logic needs fine-grained control (`SELECT ... FOR UPDATE SKIP LOCKED`-style queries) that JPA makes awkward and unpredictable. S2 showed the same holds for the rest of `core`'s persistence: DAG definition sync, run creation, and guarded state transitions (`UPDATE ... WHERE state = :expected`, checking the row count, with the transition log written in the same statement) are all precise SQL.
+- **Decision:** the `core` module uses plain JDBC (jOOQ remains an option for the lease/claim paths in S4) for everything it persists: DAG definitions, runs, task rows, state transitions, and leasing/claiming. Spring Data JPA is used only for CRUD-shaped data in the `api` module: users and roles (S7). `core` has no Spring dependency.
+- **Rationale:** the right tool for each part of one codebase, split deliberately by where precise SQL control matters for correctness under concurrency. Amended in S2: the original wording put DAG definitions on JPA; they are written by a transactional hash-checked sync and read back with verification, which JPA would not simplify, and it would pull Spring Data into a library module.
 ---
 
 ## 8. Explicitly Out of Scope

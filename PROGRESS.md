@@ -9,7 +9,7 @@ One slice per session. Commit to `main` only when `./gradlew check` is green.
 |---|---|---|---|---|
 | S0 | Bootstrap: Gradle multi-module build, Compose (TimescaleDB + Redis), CONTEXT.md, PROGRESS.md, green `./gradlew check` | §4, §14 | n/a | Done (gate green) |
 | S1 | DAG model, Kotlin DSL, dependency resolution, cycle detection (pure Kotlin in `core`, no DB) | §14, §6.1 | Tests-led | Done (gate green) |
-| S2 | Postgres schema + persistence + task/DAG-run state transitions (illegal transitions rejected, state survives restart) | §6.1, §6.2, DD-5 | Tests-led (Testcontainers) | Not started |
+| S2 | Postgres schema + persistence + task/DAG-run state transitions (illegal transitions rejected, state survives restart). Two packets: **A** pure rules + V1 migration + `DagRepository.sync`; **B** run lifecycle, guarded transitions, transition log, race + restart tests | §6.1, §6.2, DD-5 | Tests-led (Testcontainers) | In progress (A delivered, B next) |
 | S3 | Single scheduler + one worker + 3-task DAG end to end. **Phase 1 DoD:** runs end to end, transitions visible in Postgres, survives mid-run restart | §9 Phase 1 | Alongside | Not started |
 | S4 | Redis Streams, multiple workers, leases + heartbeats + fencing tokens (jOOQ/JDBC): stale-token write rejected, expired lease reclaimed | §6.3, DD-5 | Red-green | Not started |
 | S5 | Retries/backoff, dead-letter handling, worker-kill chaos test. **Phase 2 DoD:** kill a worker mid-task, another completes it, no duplicate writes | §9 Phase 2, §11 | Red-green (chaos test first) | Not started |
@@ -21,8 +21,10 @@ Milestone reviews (independent, Template 3) at the end of S3, S5, S8. Tag after 
 `phase1-done` (S3), `phase2-done` (S5), `phase3-done` (S8).
 
 ## Next
-S2: Postgres schema + persistence + task/DAG-run state transitions (§6.1, §6.2, DD-5).
-Choose the schema-migration approach first (see Later).
+S2 packet B: `RunRepository` (create a run pinned to the DAG's current version, with one PENDING `task_run` row per
+task), guarded task/run transitions that write `transition_log` in the same single statement (CTE), and the
+`RunLifecycleTest`, `TransitionRaceTest` and `RestartDurabilityTest` specs. Packet A (pure rules, `V1__core_schema.sql`
+including the run/task/log tables, `DagRepository.sync`) is the previous packet.
 
 ## Later
 Parked ideas and reminders. Do not work on these until pulled into a slice.
@@ -30,20 +32,24 @@ Parked ideas and reminders. Do not work on these until pulled into a slice.
 - Stretch: Prometheus + Grafana observability; Grafana dashboard.
 - Stretch: Terraform single VM + remote state (DD-3); check provider free-tier terms right before provisioning.
 - Before S6: verify OpenAQ's current API access/auth requirements.
-- S2: choose a schema-migration approach (not specified in the design doc) and record it below.
-- S2: define DAG-run FAILED vs PARTIALLY_FAILED precisely (they overlap when one branch dead-letters beside a
-  successful one). Pin a definition version/hash per run (input: `DagDefinition.canonicalForm()`) so editing a
-  DAG cannot change a run in flight. Decide rows vs JSONB for stored definitions (lean: rows) and the
-  code-to-Postgres sync mechanism.
 - S3: decide where pipeline declarations live. Scheduler/API need only `DagDefinition` and must not depend on
   worker code. A task whose handler is missing in the worker (deploy skew) must fail or quarantine, never skip.
+- S3: choose ONE migration owner and one process that runs `DagRepository.sync`. Spring Boot's Flyway auto-config would
+  run core's migrations in any service that has a DataSource: disable auto-migration everywhere except the owner.
+  Two code versions syncing during a rolling deploy would flip `dag.current_version_id` back and forth.
+- S3: a DAG that is removed from code stays stored and current; decide whether it needs a deactivate flag.
 - S4: extend `TaskContext` with attempt number and fencing token.
-- S5: blocked-task ("can never run") logic. Downstream tasks of a dead-lettered task stay PENDING forever, and
-  DAG-run completion needs to know they are blocked.
+- S4: the lease-expiry edge (LEASED/RUNNING -> QUEUED) is not in §6.1; add it to `TaskTransitions` and decide whether a
+  reclaim counts as an attempt (does it increment `attempt` and spend a retry?). Lease tables arrive by their own migration.
+- S5: blocked-task ("can never run") handling. S2 only classifies them (`RunOutcome.blockedTasks`); S5 owns persisting
+  or surfacing them and deciding what the run shows while it settles.
+- S5: the transition table is only enforced inside the repository; nothing stops raw SQL from skipping it
+  (no DB trigger, by decision). Revisit if a second writer ever appears.
+- S5/S7: what cancelling a run does to its non-terminal task rows (S2 only moves the run row).
 - S7: revisit design wording on DAG registration. DD-2/§4/§5 say the API registers DAGs, but pipelines are
   code-defined (handlers are lambdas); registration means structure synced to Postgres, not code upload.
 - Handle-based dependency references (typo-proof `dependsOn`) instead of strings.
-- When a module needs them: add jOOQ/JDBC, JPA, Redis client, web, and security dependencies to the relevant module only.
+- When a module needs them: add jOOQ, JPA, Redis client, web, and security dependencies to the relevant module only.
 - CI image pull: consider pinning the TimescaleDB image tag once the stack is stable.
 
 ## Decisions not in the design doc
@@ -64,3 +70,34 @@ Parked ideas and reminders. Do not work on these until pulled into a slice.
   and uses length-prefixed strings so it is unambiguous. It is the input for S2's version hash.
 - S1: `dependenciesOf`/`dependentsOf` are members of `DagDefinition` (they use a precomputed reverse index);
   `topologicalOrder`/`readyTasks` are extensions in `DagResolution.kt`.
+- S2: migrations use Flyway (versioned plain SQL in `core/src/main/resources/db/migration`, applied by
+  `Migrations.migrate(DataSource)`). Chosen over Liquibase (abstraction over Postgres-specific SQL, no gain) and a
+  hand-rolled runner (checksums and locking to rewrite). Which process runs it is decided in S3.
+- S2: JDBC only in `core` persistence. This narrows DD-5: JPA is for users/roles in the `api` module (S7); DAG
+  definitions, runs, task rows and guarded transitions are plain JDBC. `core` stays Spring-free.
+- S2: stored definitions are rows, not JSONB (`dag`, `dag_version`, `dag_version_task` with `ordinal` = declaration order,
+  `dag_version_dependency`), so FKs and CHECKs enforce structure in the database. Versions are insert-only. Hash =
+  SHA-256 hex of `canonicalForm()`; the canonical text is stored too and every load re-verifies it and the hash.
+- S2: `dag` <-> `dag_version` is circular; resolved with a nullable `dag.current_version_id` added after both tables and
+  set last (dag row, version, tasks, dependencies, then the pointer UPDATE, one transaction). A composite FK keeps a DAG
+  from pointing at another DAG's version.
+- S2: sync semantics. Per DAG name, one transaction, serialized by `pg_advisory_xact_lock`. Same hash as current: no-op.
+  New hash: new version, repoint. Hash of an older version: repoint to it (code rollback). Runs in flight keep their
+  `version_id`, so they never change. No auto-cancel. A stored DAG missing from code is left alone. A reorder-only edit
+  has the same hash, so it is a no-op and the first stored declaration order stays (order only breaks ties).
+- S2: one `task_run` row per (run, task) with a 1-based `attempt` counter; a retry moves the same row FAILED -> QUEUED and
+  increments `attempt`. (§6.1 is titled "task-attempt" but models retry as an edge on one entity.) `task_run` carries
+  `version_id` so composite FKs stop a task row naming a task outside its run's version.
+- S2: task transitions are exactly the seven edges of §6.1. Retry guard: FAILED -> QUEUED needs `attempt <= maxRetries`,
+  FAILED -> DEAD_LETTERED needs `attempt > maxRetries`. Violations throw `RetryGuardException` (an
+  `IllegalTransitionException`).
+- S2: run transitions are the six legal edges (§6.2 plus CREATED -> CANCELLED, which is not drawn in §6.2).
+- S2: run outcome rule (`RunOutcome`). Blocked = PENDING with a DEAD_LETTERED ancestor (transitive). Settled = every task
+  SUCCEEDED, DEAD_LETTERED or blocked. All SUCCEEDED -> SUCCEEDED; some SUCCEEDED task not upstream of any dead-lettered
+  task -> PARTIALLY_FAILED; otherwise FAILED. Pure classification; nothing calls it until S3.
+- S2: states are `text` + CHECK (not Postgres enums); every timestamp is `timestamptz` defaulting to `NOW()`.
+  No DB trigger duplicates the transition table (S4 would have to change it).
+- S2: `transition_log` is append-only by convention (the repository only inserts). Its timestamp column is
+  `occurred_at` (`at` is awkward as a SQL identifier). RUN rows have NULL `task_name`/`attempt`; TASK rows carry both.
+- S2: `core` gains `flyway-core` and `flyway-database-postgresql` (runtime) in main, and `HikariCP` in test. Versions
+  come from the Boot BOM.
