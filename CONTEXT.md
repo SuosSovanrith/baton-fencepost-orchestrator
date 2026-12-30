@@ -50,6 +50,10 @@ docker compose down                   # add -v to wipe data
   (DD-5, narrowed in S2.)
 - Schema changes are Flyway migrations in `core/src/main/resources/db/migration` (`V<n>__name.sql`). Never edit a
   migration that has been committed; add the next one. States are `text` + CHECK; every timestamp is `timestamptz`.
+- Every state change goes through `RunRepository`: the pure table check first, then ONE guarded statement
+  (`UPDATE ... WHERE state = :expected`, row count checked) that writes `transition_log` in the same statement via a CTE.
+  A loser or illegal move writes nothing and gets `StaleTransitionException` / `RetryGuardException` /
+  `IllegalTransitionException` / `NotFoundException`. Never UPDATE `dag_run.state` or `task_run.state` anywhere else.
 - All expiry comparisons use Postgres `NOW()`, never a local clock. (split-brain / clock skew)
 - Every task's real write is an UPSERT on a natural key: ingest `(source, timestamp)`, store
   `(source, metric, timestamp)`; transform is a pure function.
