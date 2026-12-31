@@ -21,8 +21,8 @@ Milestone reviews (independent, Template 3) at the end of S3, S5, S8. Tag after 
 `phase1-done` (S3), `phase2-done` (S5), `phase3-done` (S8).
 
 ## Next
-Close S3: run the gate and the Windows kill-and-restart check, then the milestone review (Template 3) and tag
-`phase1-done`. Then S4: Redis Streams, multiple workers, leases, heartbeats, fencing tokens.
+Phase 1 milestone: independent review (Template 3), resolve any MUST-FIX, then tag phase1-done. Then S4.
+Then S4: Redis Streams, multiple workers, leases, heartbeats, fencing tokens.
 
 ## Later
 Parked ideas and reminders. Do not work on these until pulled into a slice.
@@ -52,6 +52,11 @@ Parked ideas and reminders. Do not work on these until pulled into a slice.
   session mid-task can be overtaken by a second one; fencing tokens are the real fix.
 - S6: revisit the §14 DSL for production wiring; give `TaskContext` a run identity / logical time for the ingestors.
 - Persist a task failure's cause (S3 only logs it).
+- S4/S5: Error handling. Today an Error from a handler halts the worker. Treat non-VM Errors (NotImplementedError,
+  AssertionError, LinkageError) as task failures, keep VirtualMachineError fatal, simulate crashes differently in tests.
+- S8: POSTGRES_HOST instead of hardcoded 127.0.0.1; compose depends_on healthy / restart policy (scheduler pool fails
+  fast if Postgres is down); README notes the local default credentials.
+- After phase1-done: move "Decisions not in the design doc" from PROGRESS.md to docs/decisions.md.
 
 ## Decisions not in the design doc
 - Versions pinned at S0: JDK 21, Kotlin 2.3.10, Spring Boot 4.1.2, Gradle 9.0.0 (wrapper), Kotest 6, Testcontainers 2.
