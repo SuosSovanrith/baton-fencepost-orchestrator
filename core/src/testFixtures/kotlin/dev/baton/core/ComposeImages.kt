@@ -6,7 +6,7 @@ import java.io.File
  * Reads image references from the repo's docker-compose.yml so integration tests always
  * run against exactly the images the local stack uses (no copy that can drift).
  *
- * Gradle runs :core tests with the module directory as the working directory,
+ * Gradle runs each module's tests with the module directory as the working directory,
  * hence the "..". Expects the compose file's current layout: top-level `services:`,
  * service names indented 2 spaces, `image:` indented 4 spaces.
  */

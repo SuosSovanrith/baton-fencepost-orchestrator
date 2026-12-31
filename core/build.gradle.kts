@@ -1,5 +1,8 @@
+import org.springframework.boot.gradle.plugin.SpringBootPlugin
+
 plugins {
     `java-library`
+    `java-test-fixtures`
 }
 
 dependencies {
@@ -7,6 +10,15 @@ dependencies {
     // Versions come from the Spring Boot BOM applied by the root build.
     implementation("org.flywaydb:flyway-core")
     runtimeOnly("org.flywaydb:flyway-database-postgresql") // Flyway 10+ ships Postgres support as a separate module
+    implementation("org.slf4j:slf4j-api") // PollingLoop logging
+
+    // Test fixtures shared with :scheduler, :worker and :e2e (Postgres container, pool, raw SQL helper).
+    // testFixtures configurations do not inherit the root build's BOM, so it is repeated here.
+    testFixturesImplementation(platform(SpringBootPlugin.BOM_COORDINATES))
+    testFixturesApi(platform(SpringBootPlugin.BOM_COORDINATES))
+    testFixturesApi("org.testcontainers:testcontainers-postgresql")
+    testFixturesApi("com.zaxxer:HikariCP")
+    testFixturesRuntimeOnly("org.postgresql:postgresql")
 
     // Kotest
     testImplementation(platform("io.kotest:kotest-bom:6.2.3"))

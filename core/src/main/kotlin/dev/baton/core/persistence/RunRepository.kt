@@ -160,6 +160,70 @@ class RunRepository(private val dataSource: DataSource) {
         }
     }
 
+    /** Runs the scheduler has work for (CREATED or RUNNING), oldest first. */
+    fun activeRuns(): List<RunRecord> = dataSource.connection.use { conn ->
+        conn.prepareStatement(
+            "SELECT r.id, v.dag_name, r.version_id, r.state FROM dag_run r " +
+                    "JOIN dag_version v ON v.id = r.version_id " +
+                    "WHERE r.state IN ('CREATED', 'RUNNING') ORDER BY r.created_at, r.id",
+        ).use { ps ->
+            ps.executeQuery().use { rs ->
+                buildList {
+                    while (rs.next()) {
+                        add(
+                            RunRecord(
+                                rs.getObject(1, UUID::class.java),
+                                rs.getString(2),
+                                rs.getLong(3),
+                                RunState.valueOf(rs.getString(4)),
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * The next task a worker should execute, or null. Only tasks of RUNNING runs. A LEASED task (claimed but
+     * never started) comes before any QUEUED one; then oldest run, then declaration order.
+     *
+     * This is only a read. The claim itself is the guarded QUEUED -> LEASED transition.
+     */
+    fun claimableTask(): WorkItem? = workItems(
+        "t.state IN ('LEASED', 'QUEUED')",
+        "(t.state = 'LEASED') DESC, r.created_at, r.id, d.ordinal LIMIT 1",
+    ).firstOrNull()
+
+    /** Every RUNNING task of a RUNNING run, in the same deterministic order. */
+    fun runningTasks(): List<WorkItem> = workItems("t.state = 'RUNNING'", "r.created_at, r.id, d.ordinal")
+
+    /** [filter] and [order] are constants from this class, never input. */
+    private fun workItems(filter: String, order: String): List<WorkItem> = dataSource.connection.use { conn ->
+        conn.prepareStatement(
+            "SELECT t.run_id, v.dag_name, t.task_name, t.state FROM task_run t " +
+                    "JOIN dag_run r ON r.id = t.run_id " +
+                    "JOIN dag_version v ON v.id = t.version_id " +
+                    "JOIN dag_version_task d ON d.version_id = t.version_id AND d.name = t.task_name " +
+                    "WHERE r.state = 'RUNNING' AND $filter ORDER BY $order",
+        ).use { ps ->
+            ps.executeQuery().use { rs ->
+                buildList {
+                    while (rs.next()) {
+                        add(
+                            WorkItem(
+                                rs.getObject(1, UUID::class.java),
+                                rs.getString(2),
+                                rs.getString(3),
+                                TaskState.valueOf(rs.getString(4)),
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     fun getTask(runId: UUID, taskName: String): TaskRunRecord? =
         tasks(runId).firstOrNull { it.taskName == taskName }
 

@@ -1,3 +1,3 @@
 rootProject.name = "baton-fencepost-orchestrator"
 
-include("core", "api", "scheduler", "worker")
+include("core", "definitions", "api", "scheduler", "worker", "e2e")

@@ -10,7 +10,7 @@ One slice per session. Commit to `main` only when `./gradlew check` is green.
 | S0 | Bootstrap: Gradle multi-module build, Compose (TimescaleDB + Redis), CONTEXT.md, PROGRESS.md, green `./gradlew check` | §4, §14 | n/a | Done (gate green) |
 | S1 | DAG model, Kotlin DSL, dependency resolution, cycle detection (pure Kotlin in `core`, no DB) | §14, §6.1 | Tests-led | Done (gate green) |
 | S2 | Postgres schema + persistence + task/DAG-run state transitions (illegal transitions rejected, state survives restart). Two packets: **A** pure rules + V1 migration + `DagRepository.sync`; **B** run lifecycle, guarded transitions, transition log, race + restart tests | §6.1, §6.2, DD-5 | Tests-led (Testcontainers) | Done (gate green) |
-| S3 | Single scheduler + one worker + 3-task DAG end to end. **Phase 1 DoD:** runs end to end, transitions visible in Postgres, survives mid-run restart | §9 Phase 1 | Alongside | Not started |
+| S3 | Single scheduler + one worker + 3-task DAG end to end. **Phase 1 DoD:** runs end to end, transitions visible in Postgres, survives mid-run restart | §9 Phase 1 | Alongside | Done (gate green) |
 | S4 | Redis Streams, multiple workers, leases + heartbeats + fencing tokens (jOOQ/JDBC): stale-token write rejected, expired lease reclaimed | §6.3, DD-5 | Red-green | Not started |
 | S5 | Retries/backoff, dead-letter handling, worker-kill chaos test. **Phase 2 DoD:** kill a worker mid-task, another completes it, no duplicate writes | §9 Phase 2, §11 | Red-green (chaos test first) | Not started |
 | S6 | Weather + OpenAQ ingestors, transform, store (TimescaleDB, natural-key UPSERTs), quarantine | §10, §14 | Alongside | Not started |
@@ -21,9 +21,8 @@ Milestone reviews (independent, Template 3) at the end of S3, S5, S8. Tag after 
 `phase1-done` (S3), `phase2-done` (S5), `phase3-done` (S8).
 
 ## Next
-S3: single scheduler + one worker + a 3-task DAG end to end (Phase 1 DoD). Start by choosing the migration owner and the
-process that runs `DagRepository.sync` (see Later). The S2 building blocks are `DagRepository`, `RunRepository`
-(`createRun`, guarded `transitionTask`/`transitionRun`, `taskStates`, `transitionLog`), `readyTasks` and `RunOutcome`.
+Close S3: run the gate and the Windows kill-and-restart check, then the milestone review (Template 3) and tag
+`phase1-done`. Then S4: Redis Streams, multiple workers, leases, heartbeats, fencing tokens.
 
 ## Later
 Parked ideas and reminders. Do not work on these until pulled into a slice.
@@ -31,12 +30,7 @@ Parked ideas and reminders. Do not work on these until pulled into a slice.
 - Stretch: Prometheus + Grafana observability; Grafana dashboard.
 - Stretch: Terraform single VM + remote state (DD-3); check provider free-tier terms right before provisioning.
 - Before S6: verify OpenAQ's current API access/auth requirements.
-- S3: decide where pipeline declarations live. Scheduler/API need only `DagDefinition` and must not depend on
-  worker code. A task whose handler is missing in the worker (deploy skew) must fail or quarantine, never skip.
-- S3: choose ONE migration owner and one process that runs `DagRepository.sync`. Spring Boot's Flyway auto-config would
-  run core's migrations in any service that has a DataSource: disable auto-migration everywhere except the owner.
-  Two code versions syncing during a rolling deploy would flip `dag.current_version_id` back and forth.
-- S3: a DAG that is removed from code stays stored and current; decide whether it needs a deactivate flag.
+- A DAG that is removed from code stays stored and current; decide whether it needs a deactivate flag.
 - S4: extend `TaskContext` with attempt number and fencing token.
 - S4: the lease-expiry edge (LEASED/RUNNING -> QUEUED) is not in §6.1; add it to `TaskTransitions` and decide whether a
   reclaim counts as an attempt (does it increment `attempt` and spend a retry?). Lease tables arrive by their own migration.
@@ -46,13 +40,18 @@ Parked ideas and reminders. Do not work on these until pulled into a slice.
   (no DB trigger, by decision). Revisit if a second writer ever appears.
 - S5/S7: what cancelling a run does to its non-terminal task rows (S2 only moves the run row). Also: task transitions
   do not look at the run's state, and run transitions do not check that the tasks agree; the scheduler must enforce both.
-- S3: `RunRepository` opens a transaction per call. If the scheduler needs "transition + enqueue" atomically, add
-  a variant that takes a Connection rather than re-implementing the statements.
 - S7: revisit design wording on DAG registration. DD-2/§4/§5 say the API registers DAGs, but pipelines are
   code-defined (handlers are lambdas); registration means structure synced to Postgres, not code upload.
 - Handle-based dependency references (typo-proof `dependsOn`) instead of strings.
 - When a module needs them: add jOOQ, JPA, Redis client, web, and security dependencies to the relevant module only.
 - CI image pull: consider pinning the TimescaleDB image tag once the stack is stable.
+
+- S4: replace the polling handoff with `XADD` / `XREADGROUP`. Enqueue cannot be atomic with the state change, so
+  re-publish QUEUED tasks whose message was lost; Postgres stays the source of truth.
+- S4: remove `WorkerLock` and the orphan rule (`WorkerLoop.failOrphans`). Until then a worker that loses its lock
+  session mid-task can be overtaken by a second one; fencing tokens are the real fix.
+- S6: revisit the §14 DSL for production wiring; give `TaskContext` a run identity / logical time for the ingestors.
+- Persist a task failure's cause (S3 only logs it).
 
 ## Decisions not in the design doc
 - Versions pinned at S0: JDK 21, Kotlin 2.3.10, Spring Boot 4.1.2, Gradle 9.0.0 (wrapper), Kotest 6, Testcontainers 2.
@@ -114,3 +113,22 @@ Parked ideas and reminders. Do not work on these until pulled into a slice.
   A TASK log row's `attempt` is the attempt after the move (a retry logs the incremented number).
 - S2 (packet B): "state survives restart" is proven at the connection-pool level (new pool, same database), not by
   restarting the Postgres process. The S3 DoD (survive a mid-run restart of the processes) builds on it.
+- S3: handoff is Postgres only. `task_run.state = 'QUEUED'` is the queue; the guarded QUEUED -> LEASED is the claim.
+  Claim order: a LEASED (never started) task first, then oldest run, then declaration order. RUNNING runs only.
+- S3: new modules `definitions` (structure only; scheduler and worker depend on it) and `e2e` (tests only). Handlers
+  live in `worker`, bound by `Pipeline(definition, handlers)`; any missing or extra DAG or task fails startup.
+  The §14 `dag { execute { } }` DSL is therefore unused in production wiring for now; revisit in S6.
+- S3: the scheduler alone runs `Migrations.migrate` and `DagRepository.syncAll`, at startup. The worker polls until
+  the schema exists. No Boot Flyway/DataSource auto-configuration; each app builds its own Hikari pool.
+- S3: `--baton.trigger=<dag>` creates one run at scheduler startup. A stand-in until the API can (S7).
+- S3: toy tasks use `maxRetries = 1` (§9 says no retries yet) so an orphaned task can run again. They log and sleep.
+- S3 STOPGAP, superseded by S4's lease-expiry edge: a task found RUNNING by the only worker is orphaned and moves
+  RUNNING -> FAILED, then the normal retry rule applies. This does NOT decide S4's open question of whether a
+  reclaim spends an attempt. A LEASED orphan never started, so it is simply run.
+- S3: one worker, enforced by `pg_try_advisory_lock` on a dedicated connection, retrying for
+  `baton.worker.lock-window` (30s) and re-checked before every claim.
+- S3: execution is at-least-once. A task can run twice after a crash, or if its result could not be written
+  (it is then treated as an orphan and spends a retry). S6's natural-key upserts make re-runs safe.
+- S3: the worker catches `Exception` (task FAILED), never `Error`; an Error halts the process. Database errors are
+  logged and polling continues. Shutdown stops claiming and waits up to `baton.worker.shutdown-timeout` (30s).
+- S3: the scheduler caches definitions by `version_id` (versions are immutable).

@@ -6,8 +6,8 @@ import javax.sql.DataSource
 /**
  * Applies the versioned SQL migrations in `db/migration` (Flyway).
  *
- * Which process runs this in production is decided in S3. Spring Boot's Flyway auto-configuration
- * would also run it in any service that has a DataSource, so there must be exactly one owner.
+ * The scheduler is the only process that calls this (S3). The apps do not depend on Spring Boot's Flyway
+ * auto-configuration, which would otherwise migrate from every service that has a DataSource.
  */
 object Migrations {
     const val LOCATION = "classpath:db/migration"

@@ -147,6 +147,7 @@ Each entry: **Decision → Context → Rationale → Alternatives considered →
 - **Context:** the leasing/claiming logic needs fine-grained control (`SELECT ... FOR UPDATE SKIP LOCKED`-style queries) that JPA makes awkward and unpredictable. S2 showed the same holds for the rest of `core`'s persistence: DAG definition sync, run creation, and guarded state transitions (`UPDATE ... WHERE state = :expected`, checking the row count, with the transition log written in the same statement) are all precise SQL.
 - **Decision:** the `core` module uses plain JDBC (jOOQ remains an option for the lease/claim paths in S4) for everything it persists: DAG definitions, runs, task rows, state transitions, and leasing/claiming. Spring Data JPA is used only for CRUD-shaped data in the `api` module: users and roles (S7). `core` has no Spring dependency.
 - **Rationale:** the right tool for each part of one codebase, split deliberately by where precise SQL control matters for correctness under concurrency. Amended in S2: the original wording put DAG definitions on JPA; they are written by a transactional hash-checked sync and read back with verification, which JPA would not simplify, and it would pull Spring Data into a library module.
+
 ---
 
 ## 8. Explicitly Out of Scope

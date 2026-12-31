@@ -12,7 +12,7 @@ import java.util.concurrent.Executors
 import javax.sql.DataSource
 
 /** Shared plumbing for the Postgres-backed specs. Each spec still starts and stops its own single container. */
-internal object TestPostgres {
+object TestPostgres {
     /** The same TimescaleDB image docker-compose.yml runs (see ComposeImages). */
     fun newContainer(): PostgreSQLContainer =
         PostgreSQLContainer(
@@ -50,7 +50,7 @@ internal object TestPostgres {
 }
 
 /** Tiny raw-SQL helper for assertions and seeding. One pooled connection per call. */
-internal class Sql(private val dataSource: DataSource) {
+class Sql(private val dataSource: DataSource) {
     fun update(sql: String, vararg params: Any): Int =
         dataSource.connection.use { conn ->
             conn.prepareStatement(sql).use { ps ->
