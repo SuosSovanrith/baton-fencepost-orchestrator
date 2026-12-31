@@ -1,6 +1,6 @@
 # CONTEXT.md: Baton (baton-fencepost-orchestrator)
 
-Read this first, every session. Spec: `docs/design.md` (§ refs below). Current state: `PROGRESS.md`.
+Read this first, every session. Spec: `docs/design.md` (§ refs below). State: `PROGRESS.md`. History: `docs/decisions.md`.
 
 ## What this is
 Baton is a minimal distributed task-orchestration engine in Kotlin/Spring Boot, built around one hard problem:
@@ -96,5 +96,5 @@ of any dead-lettered task. A PENDING task downstream of a dead-lettered one is "
 - Plan before code. One slice per session. Stay in scope: park extras in `PROGRESS.md` under "Later".
 - Follow the slice's test mode in `PROGRESS.md` (Tests-led, Alongside, Red-green; S5 writes the chaos test first).
 - Commit to `main` only when `./gradlew check` is green. Milestone reviews and `phaseN-done` tags are listed in `PROGRESS.md`.
-- Anything decided that the design doc does not cover goes in `PROGRESS.md` under "Decisions not in the design doc".
+- Anything decided that the design doc does not cover goes in `docs/decisions.md` (append at the bottom).
 - Return packet at the end of every session: full file paths (from repo root) + deleted files + commit message.
