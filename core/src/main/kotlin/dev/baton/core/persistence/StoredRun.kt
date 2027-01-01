@@ -44,4 +44,6 @@ data class TransitionLogEntry(
     val to: String,
     val attempt: Int?,
     val at: OffsetDateTime,
+    /** Token the move was made under; null for moves without a lease. */
+    val fencingToken: Long? = null,
 )

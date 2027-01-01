@@ -7,9 +7,9 @@ annotation class BatonDsl
 
 /**
  * What a handler is told about the attempt it is running.
- * S4 will add the attempt number and the fencing token.
+ * [attempt] is 1-based. A handler that writes data should pass [fencingToken] on to its storage.
  */
-data class TaskContext(val dagName: String, val taskName: String)
+data class TaskContext(val dagName: String, val taskName: String, val attempt: Int, val fencingToken: Long)
 
 /** The executable part of a task. Lives in the process, never in Postgres. */
 fun interface TaskHandler {

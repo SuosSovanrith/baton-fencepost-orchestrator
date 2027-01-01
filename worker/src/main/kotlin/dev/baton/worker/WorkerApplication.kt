@@ -3,13 +3,16 @@ package dev.baton.worker
 import com.zaxxer.hikari.HikariConfig
 import com.zaxxer.hikari.HikariDataSource
 import dev.baton.core.dag.Pipeline
+import dev.baton.core.queue.RedisTaskQueue
 import dev.baton.core.runtime.PollingLoop
 import dev.baton.definitions.Dags
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.boot.autoconfigure.SpringBootApplication
 import org.springframework.boot.runApplication
 import org.springframework.context.annotation.Bean
+import java.net.InetAddress
 import java.time.Duration
+import java.util.UUID
 
 @SpringBootApplication
 class WorkerApplication {
@@ -29,28 +32,33 @@ class WorkerApplication {
             jdbcUrl = url
             username = user
             this.password = password
-            maximumPoolSize = 4 // one of these is held by the worker lock
+            maximumPoolSize = 4
             connectionTimeout = 5_000
-            initializationFailTimeout = -1 // let the lock's retry window cover a database that is still starting
+            initializationFailTimeout = -1 // a database that is still starting is retried by the polling loop
         },
     )
 
     @Bean
-    fun workerLock(
-        dataSource: HikariDataSource,
-        @Value("\${baton.worker.lock-window:30s}") window: Duration,
-    ): WorkerLock = WorkerLock(dataSource, window).also { it.acquire() }
+    fun taskQueue(
+        @Value("\${baton.redis.host}") host: String,
+        @Value("\${baton.redis.port}") port: Int,
+    ): RedisTaskQueue = RedisTaskQueue(host, port)
 
-    /** On shutdown Spring closes this first (waiting for the task in flight), then the lock, then the pool. */
+    /** On shutdown Spring closes this first (waiting for the task in flight), then the queue and the pool. */
     @Bean
     fun workerLoop(
         dataSource: HikariDataSource,
         pipelines: WorkerPipelineSet,
-        lock: WorkerLock,
+        queue: RedisTaskQueue,
         @Value("\${baton.worker.interval:500ms}") interval: Duration,
         @Value("\${baton.worker.shutdown-timeout:30s}") shutdownTimeout: Duration,
+        @Value("\${baton.worker.lease-ttl:30s}") leaseTtl: Duration,
+        @Value("\${baton.worker.heartbeat-interval:10s}") heartbeatInterval: Duration,
     ): PollingLoop {
-        val worker = WorkerLoop(dataSource, pipelines.pipelines, lock)
+        val host = InetAddress.getLocalHost().hostName
+        val id = "$host-${ProcessHandle.current().pid()}-${UUID.randomUUID().toString().take(8)}"
+        val settings = WorkerSettings(id, leaseTtl = leaseTtl, heartbeatInterval = heartbeatInterval)
+        val worker = WorkerLoop(dataSource, pipelines.pipelines, queue, settings)
         return PollingLoop(
             name = "worker",
             idleWait = interval,

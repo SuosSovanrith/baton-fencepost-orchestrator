@@ -10,6 +10,7 @@ import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.nulls.shouldNotBeNull
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
+import java.time.Duration
 import java.util.UUID
 
 /**
@@ -49,40 +50,35 @@ class TransitionRaceTest : FunSpec({
     fun logRows(run: UUID, where: String): Long =
         sql.long("SELECT count(*) FROM transition_log WHERE run_id = ? AND $where", run)
 
-    test("16 threads race QUEUED -> LEASED, 20 rounds: one winner, 15 stale, one log row") {
+    test("16 workers race to claim one task, 20 rounds: one lease with token 1, one log row") {
         reset()
         repeat(20) { round ->
             val run = runs.createRun("race").id
+            runs.driveRun(run, RunState.RUNNING)
             runs.driveTask(run, "t", TaskState.QUEUED)
 
-            val results = TestPostgres.concurrently(threads) {
-                runCatching { runs.transitionTask(run, "t", TaskState.QUEUED, TaskState.LEASED) }
+            val results = TestPostgres.concurrently(threads) { i ->
+                runs.claim(run, "t", "worker-$i", Duration.ofHours(1))
             }
 
             withClue("round $round") {
-                results.count { it.isSuccess } shouldBe 1
-                results.count { it.isFailure } shouldBe threads - 1
-            }
-            for (loser in results.filter { it.isFailure }) {
-                val stale = loser.exceptionOrNull().shouldBeInstanceOf<StaleTransitionException>()
-                stale.expected shouldBe TaskState.QUEUED
-                stale.actual shouldBe TaskState.LEASED
+                results.filterNotNull().map { it.fencingToken } shouldBe listOf(1L)
             }
             runs.getTask(run, "t").shouldNotBeNull().state shouldBe TaskState.LEASED
             logRows(run, "to_state = 'LEASED'") shouldBe 1
-            logRows(run, "TRUE") shouldBe 2 // PENDING -> QUEUED, then the one winning QUEUED -> LEASED
+            logRows(run, "entity = 'TASK'") shouldBe 2 // PENDING -> QUEUED, then the one winning claim
         }
     }
 
-    test("RUNNING -> SUCCEEDED racing RUNNING -> FAILED: exactly one winner, the log shows one exit from RUNNING") {
+    test("SUCCEEDED racing FAILED under one lease: exactly one winner, the log shows one exit from RUNNING") {
         reset()
         repeat(10) {
             val run = runs.createRun("race").id
-            runs.driveTask(run, "t", TaskState.RUNNING)
+            val lease = runs.driveTask(run, "t", TaskState.RUNNING)!!
 
             val results = TestPostgres.concurrently(threads) { i ->
                 val target = if (i % 2 == 0) TaskState.SUCCEEDED else TaskState.FAILED
-                target to runCatching { runs.transitionTask(run, "t", TaskState.RUNNING, target) }
+                target to runCatching { runs.complete(lease, target) }
             }
 
             val winners = results.filter { it.second.isSuccess }
@@ -90,8 +86,8 @@ class TransitionRaceTest : FunSpec({
             val winningState = winners.single().first
             runs.getTask(run, "t").shouldNotBeNull().state shouldBe winningState
             for ((_, outcome) in results.filter { it.second.isFailure }) {
-                val stale = outcome.exceptionOrNull().shouldBeInstanceOf<StaleTransitionException>()
-                stale.actual shouldBe winningState
+                val stale = outcome.exceptionOrNull().shouldBeInstanceOf<StaleLeaseException>()
+                stale.actualState shouldBe winningState
             }
             logRows(run, "from_state = 'RUNNING'") shouldBe 1
         }

@@ -8,6 +8,7 @@ import dev.baton.core.dag.TaskState
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.nulls.shouldNotBeNull
 import io.kotest.matchers.shouldBe
+import java.time.Duration
 
 /**
  * "State survives restart", at the level this slice can prove: everything an application holds in memory
@@ -49,7 +50,7 @@ class RestartDurabilityTest : FunSpec({
         dagsA.sync(flow)
         val run = runsA.createRun("flow")
         runsA.transitionRun(run.id, RunState.CREATED, RunState.RUNNING)
-        runsA.driveTask(run.id, "once", TaskState.RUNNING)
+        val lease = runsA.driveTask(run.id, "once", TaskState.RUNNING)!!
         runsA.driveTask(run.id, "retry", TaskState.FAILED)
         runsA.transitionTask(run.id, "retry", TaskState.FAILED, TaskState.QUEUED)
         val logBefore = runsA.transitionLog(run.id).map { it.key() }
@@ -71,8 +72,8 @@ class RestartDurabilityTest : FunSpec({
         dagsB.version(run.versionId).shouldNotBeNull().definition shouldBe flow
 
         // The state machine carries on from the committed state, guards included.
-        runsB.transitionTask(run.id, "once", TaskState.RUNNING, TaskState.SUCCEEDED)
-        runsB.transitionTask(run.id, "retry", TaskState.QUEUED, TaskState.LEASED).attempt shouldBe 2
+        runsB.complete(lease, TaskState.SUCCEEDED) // the holder outlived its pool; the token is in Postgres
+        runsB.claim(run.id, "retry", "b", Duration.ofHours(1)).shouldNotBeNull().attempt shouldBe 2
         poolB.close()
 
         // --- third "process": sees what the second one committed ---

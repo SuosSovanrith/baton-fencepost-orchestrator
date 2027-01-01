@@ -15,6 +15,7 @@ import io.kotest.assertions.throwables.shouldThrowExactly
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.nulls.shouldNotBeNull
 import io.kotest.matchers.shouldBe
+import java.time.Duration
 import java.util.UUID
 
 class RunLifecycleTest : FunSpec({
@@ -98,23 +99,34 @@ class RunLifecycleTest : FunSpec({
             TaskState.PENDING to TaskState.QUEUED,
             TaskState.QUEUED to TaskState.LEASED,
             TaskState.LEASED to TaskState.RUNNING,
+            TaskState.LEASED to TaskState.QUEUED,
             TaskState.RUNNING to TaskState.SUCCEEDED,
             TaskState.RUNNING to TaskState.FAILED,
+            TaskState.RUNNING to TaskState.QUEUED,
             TaskState.FAILED to TaskState.QUEUED,
             TaskState.FAILED to TaskState.DEAD_LETTERED,
         )
         for ((from, to) in legal) {
             val run = runs.createRun("flow").id
-            val isRetry = from == TaskState.FAILED && to == TaskState.QUEUED
-            val task = if (isRetry) "retry" else "once"
-            runs.driveTask(run, task, from)
+            val spends = to == TaskState.QUEUED && (from == TaskState.FAILED || from == TaskState.RUNNING)
+            val task = if (spends) "retry" else "once"
+            val lease = runs.driveTask(run, task, from)
+            // Claims need a RUNNING run.
+            if (runs.getRun(run)!!.state == RunState.CREATED) runs.driveRun(run, RunState.RUNNING)
             val before = logCount(run)
 
-            val after = runs.transitionTask(run, task, from, to)
+            when {
+                to == TaskState.LEASED -> runs.claim(run, task, "w", Duration.ofHours(1)).shouldNotBeNull()
+                to == TaskState.RUNNING -> runs.start(lease!!)
+                from == TaskState.RUNNING && to != TaskState.QUEUED -> runs.complete(lease!!, to)
+                to == TaskState.QUEUED && (from == TaskState.LEASED || from == TaskState.RUNNING) -> {
+                    sql.expireLease(run, task)
+                    runs.reclaimExpired(TaskRef(run, task)) shouldBe TaskState.QUEUED
+                }
+                else -> runs.transitionTask(run, task, from, to)
+            }
 
-            after.state shouldBe to
-            after.attempt shouldBe (if (isRetry) 2 else 1)
-            runs.getTask(run, task) shouldBe after
+            runs.getTask(run, task) shouldBe TaskRunRecord(run, task, to, if (spends) 2 else 1)
             logCount(run) shouldBe before + 1
             val last = runs.transitionLog(run).last()
             last.from shouldBe from.name
@@ -134,7 +146,7 @@ class RunLifecycleTest : FunSpec({
                 tried++
             }
         }
-        tried shouldBe 42
+        tried shouldBe 40
         runs.tasks(run).all { it.state == TaskState.PENDING && it.attempt == 1 } shouldBe true
         logCount(run) shouldBe 0
     }
@@ -251,15 +263,15 @@ class RunLifecycleTest : FunSpec({
     test("a retry increments the attempt, and an exhausted task cannot retry again") {
         reset()
         val run = runs.createRun("flow").id
-        runs.driveTask(run, "retry", TaskState.RUNNING)
+        var lease = runs.driveTask(run, "retry", TaskState.RUNNING)!!
 
         for (nextAttempt in 2..3) {
-            runs.transitionTask(run, "retry", TaskState.RUNNING, TaskState.FAILED)
+            runs.complete(lease, TaskState.FAILED)
             runs.transitionTask(run, "retry", TaskState.FAILED, TaskState.QUEUED).attempt shouldBe nextAttempt
-            runs.transitionTask(run, "retry", TaskState.QUEUED, TaskState.LEASED)
-            runs.transitionTask(run, "retry", TaskState.LEASED, TaskState.RUNNING)
+            lease = runs.claim(run, "retry", "w", Duration.ofHours(1)).shouldNotBeNull()
+            runs.start(lease)
         }
-        runs.transitionTask(run, "retry", TaskState.RUNNING, TaskState.FAILED)
+        runs.complete(lease, TaskState.FAILED)
 
         val refused = shouldThrow<RetryGuardException> {
             runs.transitionTask(run, "retry", TaskState.FAILED, TaskState.QUEUED)

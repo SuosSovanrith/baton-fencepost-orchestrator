@@ -6,6 +6,7 @@ import dev.baton.core.dag.TaskState
 import dev.baton.core.dag.TaskTransitions
 import java.sql.Connection
 import java.sql.ResultSet
+import java.time.Duration
 import java.time.OffsetDateTime
 import java.util.UUID
 import javax.sql.DataSource
@@ -138,6 +139,31 @@ class RunRepository(private val dataSource: DataSource) {
             if (!won) throw diagnoseRun(conn, runId, from)
         }
     }
+
+    // --- S4 scaffolding: signatures only. Packet B implements them. ---
+
+    /** QUEUED -> LEASED with the next token, only in a RUNNING run. Null if the task is not claimable. */
+    fun claim(runId: UUID, taskName: String, owner: String, ttl: Duration): Lease? = null
+
+    /** LEASED -> RUNNING. @throws StaleLeaseException */
+    fun start(lease: Lease) {}
+
+    /** Pushes expiry to NOW() + [ttl]. Refused once expired. @throws StaleLeaseException */
+    fun renew(lease: Lease, ttl: Duration) {}
+
+    /** RUNNING -> SUCCEEDED or FAILED. Accepted while the token is current. @throws StaleLeaseException */
+    fun complete(lease: Lease, result: TaskState) {}
+
+    /** LEASED or RUNNING tasks of RUNNING runs whose lease has expired. */
+    fun expiredLeases(): List<TaskRef> = emptyList()
+
+    /** Takes back one expired lease. Returns the new state, or null if it was not expired (any more). */
+    fun reclaimExpired(task: TaskRef): TaskState? = null
+
+    /** QUEUED tasks of RUNNING runs never published, or last published at least [republishAfter] ago. */
+    fun dueForPublish(republishAfter: Duration): List<TaskRef> = emptyList()
+
+    fun markPublished(task: TaskRef) {}
 
     fun getRun(runId: UUID): RunRecord? = dataSource.connection.use { conn ->
         conn.prepareStatement(

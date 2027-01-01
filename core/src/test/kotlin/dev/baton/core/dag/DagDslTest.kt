@@ -44,8 +44,8 @@ class DagDslTest : FunSpec({
         }
 
         pipeline.handlers.keys shouldBe setOf("a", "b")
-        pipeline.handlerFor("a").handle(TaskContext("d", "a"))
-        seen shouldBe listOf(TaskContext("d", "a"))
+        pipeline.handlerFor("a").handle(TaskContext("d", "a", 1, 1))
+        seen shouldBe listOf(TaskContext("d", "a", 1, 1))
         shouldThrow<IllegalArgumentException> { pipeline.handlerFor("nope") }
     }
 

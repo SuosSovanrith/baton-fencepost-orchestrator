@@ -11,6 +11,7 @@ dependencies {
     implementation("org.flywaydb:flyway-core")
     runtimeOnly("org.flywaydb:flyway-database-postgresql") // Flyway 10+ ships Postgres support as a separate module
     implementation("org.slf4j:slf4j-api") // PollingLoop logging
+    implementation("redis.clients:jedis") // RedisTaskQueue (S4)
 
     // Test fixtures shared with :scheduler, :worker and :e2e (Postgres container, pool, raw SQL helper).
     // testFixtures configurations do not inherit the root build's BOM, so it is repeated here.
@@ -18,6 +19,7 @@ dependencies {
     testFixturesApi(platform(SpringBootPlugin.BOM_COORDINATES))
     testFixturesApi("org.testcontainers:testcontainers-postgresql")
     testFixturesApi("com.zaxxer:HikariCP")
+    testFixturesApi("redis.clients:jedis")
     testFixturesRuntimeOnly("org.postgresql:postgresql")
 
     // Kotest

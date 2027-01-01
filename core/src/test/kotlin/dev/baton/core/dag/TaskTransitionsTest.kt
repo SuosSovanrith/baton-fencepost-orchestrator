@@ -6,11 +6,14 @@ import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.shouldBe
 
 class TaskTransitionsTest : FunSpec({
-    // Written out independently of the implementation: design section 6.1.
+    // Written out independently of the implementation: design section 6.1,
+    // including the two lease-expiry edges added in S4.
     val legal = setOf(
         TaskState.PENDING to TaskState.QUEUED,
         TaskState.QUEUED to TaskState.LEASED,
         TaskState.LEASED to TaskState.RUNNING,
+        TaskState.LEASED to TaskState.QUEUED,
+        TaskState.RUNNING to TaskState.QUEUED,
         TaskState.RUNNING to TaskState.SUCCEEDED,
         TaskState.RUNNING to TaskState.FAILED,
         TaskState.FAILED to TaskState.QUEUED,
@@ -18,15 +21,15 @@ class TaskTransitionsTest : FunSpec({
     )
     val allPairs = TaskState.entries.flatMap { from -> TaskState.entries.map { to -> from to to } }
 
-    test("the table has exactly the seven edges of section 6.1") {
-        legal.size shouldBe 7
+    test("the table has exactly the nine edges of section 6.1") {
+        legal.size shouldBe 9
         allPairs.filter { (from, to) -> TaskTransitions.isLegal(from, to) }.toSet() shouldBe legal
         for ((from, to) in legal) TaskTransitions.requireLegal(from, to)
     }
 
-    test("the other 42 of the 49 pairs are illegal, including staying in the same state") {
+    test("the other 40 of the 49 pairs are illegal, including staying in the same state") {
         val illegal = allPairs.filter { it !in legal }
-        illegal.size shouldBe 42
+        illegal.size shouldBe 40
         for ((from, to) in illegal) {
             TaskTransitions.isLegal(from, to) shouldBe false
             shouldThrowExactly<IllegalTransitionException> { TaskTransitions.requireLegal(from, to) }
@@ -77,8 +80,17 @@ class TaskTransitionsTest : FunSpec({
         }
     }
 
-    test("the retry guard only constrains the two edges out of FAILED") {
-        for ((from, to) in legal.filter { it.first != TaskState.FAILED }) {
+    test("reclaiming a RUNNING task needs an attempt left; reclaiming a LEASED one does not") {
+        TaskTransitions.requireRetryGuard(TaskState.RUNNING, TaskState.QUEUED, 1, 1)
+        shouldThrow<RetryGuardException> {
+            TaskTransitions.requireRetryGuard(TaskState.RUNNING, TaskState.QUEUED, 1, 0)
+        }
+        TaskTransitions.requireRetryGuard(TaskState.LEASED, TaskState.QUEUED, 1, 0)
+    }
+
+    test("the retry guard constrains only the edges out of FAILED and RUNNING -> QUEUED") {
+        val guarded = setOf(TaskState.RUNNING to TaskState.QUEUED)
+        for ((from, to) in legal.filter { it.first != TaskState.FAILED && it !in guarded }) {
             for (attempt in 1..4) TaskTransitions.requireRetryGuard(from, to, attempt, 0)
         }
     }
@@ -89,9 +101,10 @@ class TaskTransitionsTest : FunSpec({
         }
     }
 
-    test("only FAILED -> QUEUED advances the attempt") {
+    test("only FAILED -> QUEUED and RUNNING -> QUEUED advance the attempt") {
         for ((from, to) in allPairs) {
-            val expected = if (from == TaskState.FAILED && to == TaskState.QUEUED) 4 else 3
+            val spends = to == TaskState.QUEUED && (from == TaskState.FAILED || from == TaskState.RUNNING)
+            val expected = if (spends) 4 else 3
             TaskTransitions.attemptAfter(from, to, 3) shouldBe expected
         }
     }

@@ -14,3 +14,6 @@ class RetryGuardException(
     val maxRetries: Int,
     message: String,
 ) : IllegalTransitionException(message)
+
+/** The edge is legal but belongs to a lease holder or the reaper, so `transitionTask` refuses it. */
+class LeaseRequiredException(message: String) : IllegalTransitionException(message)

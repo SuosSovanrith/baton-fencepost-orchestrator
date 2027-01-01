@@ -2,6 +2,7 @@ package dev.baton.scheduler
 
 import com.zaxxer.hikari.HikariConfig
 import com.zaxxer.hikari.HikariDataSource
+import dev.baton.core.queue.RedisTaskQueue
 import dev.baton.core.runtime.PollingLoop
 import dev.baton.definitions.Dags
 import org.springframework.beans.factory.annotation.Value
@@ -28,15 +29,23 @@ class SchedulerApplication {
         },
     )
 
+    @Bean
+    fun taskQueue(
+        @Value("\${baton.redis.host}") host: String,
+        @Value("\${baton.redis.port}") port: Int,
+    ): RedisTaskQueue = RedisTaskQueue(host, port)
+
     /** Spring calls close() on shutdown, before it closes the pool this bean depends on. */
     @Bean
     fun schedulerLoop(
         dataSource: HikariDataSource,
         @Value("\${baton.scheduler.interval:1s}") interval: Duration,
         @Value("\${baton.trigger:}") trigger: String,
+        queue: RedisTaskQueue,
+        @Value("\${baton.scheduler.republish-after:30s}") republishAfter: Duration,
     ): PollingLoop {
         SchedulerStartup.run(dataSource, Dags.all, trigger)
-        val tick = SchedulerTick(dataSource)
+        val tick = SchedulerTick(dataSource, queue, republishAfter)
         return PollingLoop(
             name = "scheduler",
             idleWait = interval,

@@ -2,6 +2,8 @@ package dev.baton.core.persistence
 
 import dev.baton.core.dag.RunState
 import dev.baton.core.dag.TaskState
+import io.kotest.matchers.nulls.shouldNotBeNull
+import java.time.Duration
 import java.util.UUID
 
 /** Legal routes from a fresh (PENDING) task to each state. DEAD_LETTERED needs a task with maxRetries = 0. */
@@ -27,13 +29,28 @@ internal val runPaths: Map<RunState, List<RunState>> = mapOf(
     RunState.CANCELLED to listOf(RunState.CANCELLED),
 )
 
-/** Walks a fresh task to [target] through legal transitions. */
-internal fun RunRepository.driveTask(runId: UUID, task: String, target: TaskState) {
+/**
+ * Walks a fresh task to [target] the way production does: lease edges go through claim/start/complete.
+ * A claim needs a RUNNING run, so a CREATED run is started first (one extra RUN log row).
+ * Returns the lease, if the path took one.
+ */
+internal fun RunRepository.driveTask(runId: UUID, task: String, target: TaskState): Lease? {
+    val path = taskPaths.getValue(target)
+    if (TaskState.LEASED in path && getRun(runId)!!.state == RunState.CREATED) {
+        transitionRun(runId, RunState.CREATED, RunState.RUNNING)
+    }
     var current = TaskState.PENDING
-    for (next in taskPaths.getValue(target)) {
-        transitionTask(runId, task, current, next)
+    var lease: Lease? = null
+    for (next in path) {
+        when (next) {
+            TaskState.LEASED -> lease = claim(runId, task, "driver", Duration.ofHours(1)).shouldNotBeNull()
+            TaskState.RUNNING -> start(lease!!)
+            TaskState.SUCCEEDED, TaskState.FAILED -> complete(lease!!, next)
+            else -> transitionTask(runId, task, current, next)
+        }
         current = next
     }
+    return lease
 }
 
 /** Walks a fresh run to [target] through legal transitions. */

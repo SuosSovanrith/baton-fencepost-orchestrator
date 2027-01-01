@@ -10,14 +10,20 @@ import dev.baton.core.persistence.DagRepository
 import dev.baton.core.persistence.RunRecord
 import dev.baton.core.persistence.RunRepository
 import dev.baton.core.persistence.StaleTransitionException
+import dev.baton.core.queue.TaskQueue
 import org.slf4j.LoggerFactory
+import java.time.Duration
 import javax.sql.DataSource
 
 /**
  * One scheduling pass over every CREATED or RUNNING run. All state lives in Postgres, so a restarted
  * scheduler simply carries on. Moving a task to QUEUED is the handoff to the worker.
  */
-class SchedulerTick(dataSource: DataSource) {
+class SchedulerTick(
+    dataSource: DataSource,
+    private val queue: TaskQueue,
+    private val republishAfter: Duration = Duration.ofSeconds(30),
+) {
     private val log = LoggerFactory.getLogger(SchedulerTick::class.java)
     private val dags = DagRepository(dataSource)
     private val runs = RunRepository(dataSource)
