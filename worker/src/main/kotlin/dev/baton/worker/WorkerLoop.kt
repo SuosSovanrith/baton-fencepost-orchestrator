@@ -93,33 +93,36 @@ class WorkerLoop(
         }
 
         val heartbeat = startHeartbeat(lease)
-        val result = try {
+        val outcome = try {
             runHandler(lease)
         } finally {
             heartbeat.close()
         }
 
         try {
-            runs.complete(lease, result)
+            runs.complete(lease, outcome.result, outcome.cause)
         } catch (e: StaleLeaseException) {
-            log.warn("result {} discarded: {}", result, e.message)
+            log.warn("result {} discarded: {}", outcome.result, e.message)
         }
     }
 
-    private fun runHandler(lease: Lease): TaskState {
+    private class Outcome(val result: TaskState, val cause: String? = null)
+
+    private fun runHandler(lease: Lease): Outcome {
         val handler = pipelines[lease.dagName]?.handlers?.get(lease.taskName)
         if (handler == null) {
-            log.error("no handler for task '{}' of DAG '{}'", lease.taskName, lease.dagName)
-            return TaskState.FAILED
+            val cause = "no handler for task '${lease.taskName}' of DAG '${lease.dagName}'"
+            log.error(cause)
+            return Outcome(TaskState.FAILED, cause)
         }
         return try {
             handler.handle(TaskContext(lease.dagName, lease.taskName, lease.attempt, lease.fencingToken))
-            TaskState.SUCCEEDED
+            Outcome(TaskState.SUCCEEDED)
         } catch (e: VirtualMachineError) {
             throw e
         } catch (e: Throwable) {
             log.error("task '{}' of run {} failed", lease.taskName, lease.runId, e)
-            TaskState.FAILED
+            Outcome(TaskState.FAILED, e.toString())
         } finally {
             // An interrupt flag left by the handler would break the heartbeat shutdown and the finish.
             Thread.interrupted()

@@ -63,14 +63,14 @@ java -jar worker/build/libs/worker-0.1.0-SNAPSHOT.jar [--baton.toy.delay=20s]   
 - Pipeline = `DagDefinition` (persisted: names, deps, `maxRetries`; no lambdas) + handlers (in-process, looked up
   by (dag, task)). Scheduler/API use only `DagDefinition`. Pipelines are code-defined and synced to Postgres;
   no lambda upload. Each stored version is identified by the SHA-256 of `DagDefinition.canonicalForm()`; runs pin a version.
-- `maxRetries` = retries after the first attempt (attempts = 1 + `maxRetries`), default 0, non-negative.
+- `maxRetries` = retries after the first attempt (attempts = 1 + `maxRetries`), default 0, non-negative. A retry waits until `not_before` (5s doubling to 60s; claim and publish check it).
 - Handlers receive `TaskContext(dagName, taskName, attempt, fencingToken)`. Handler/definition mismatch
   fails worker startup; an unknown task at run time is FAILED. Execution is at-least-once.
 
 ## State machines
 ```
 Task attempt:  PENDING -> QUEUED -> LEASED -> RUNNING -> SUCCEEDED
-                                              RUNNING -> FAILED -> retries left?  QUEUED (retry)
+                                              RUNNING -> FAILED -> retries left?  QUEUED (retry, after backoff)
                                                                 -> none left?     DEAD_LETTERED
 DAG run:       CREATED -> RUNNING -> SUCCEEDED
                                   -> FAILED            (a task exhausted its retries)
@@ -78,7 +78,7 @@ DAG run:       CREATED -> RUNNING -> SUCCEEDED
                                   -> CANCELLED         (OPERATOR cancels manually)
                CREATED -> CANCELLED                    (added in S2)
 Lease:         ACTIVE -(heartbeat on time)-> ACTIVE
-               ACTIVE -(heartbeat missed past timeout)-> EXPIRED -> RECLAIMED (LEASED/RUNNING -> QUEUED)
+               ACTIVE -(heartbeat missed past timeout)-> EXPIRED -> RECLAIMED (LEASED/RUNNING -> QUEUED, no backoff)
                Each grant carries a monotonically increasing fencing token (zombie worker defence).
 ```
 Rules live in `dev.baton.core.dag` (`TaskTransitions`, `RunTransitions`, `RunOutcome`). Run FAILED vs

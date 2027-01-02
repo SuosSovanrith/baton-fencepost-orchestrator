@@ -4,6 +4,7 @@ import com.zaxxer.hikari.HikariConfig
 import com.zaxxer.hikari.HikariDataSource
 import dev.baton.core.queue.RedisTaskQueue
 import dev.baton.core.runtime.PollingLoop
+import dev.baton.core.runtime.RetryDelay
 import dev.baton.definitions.Dags
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.boot.autoconfigure.SpringBootApplication
@@ -43,9 +44,12 @@ class SchedulerApplication {
         @Value("\${baton.trigger:}") trigger: String,
         queue: RedisTaskQueue,
         @Value("\${baton.scheduler.republish-after:30s}") republishAfter: Duration,
+        @Value("\${baton.scheduler.retry-initial:5s}") retryInitial: Duration,
+        @Value("\${baton.scheduler.retry-max:60s}") retryMax: Duration,
     ): PollingLoop {
+        val retryDelay = RetryDelay(retryInitial, retryMax) // a bad setting fails startup before anything runs
         SchedulerStartup.run(dataSource, Dags.all, trigger)
-        val tick = SchedulerTick(dataSource, queue, republishAfter)
+        val tick = SchedulerTick(dataSource, queue, republishAfter, retryDelay)
         return PollingLoop(
             name = "scheduler",
             idleWait = interval,

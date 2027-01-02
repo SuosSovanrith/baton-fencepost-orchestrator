@@ -25,7 +25,7 @@ class SchedulerTick(
     dataSource: DataSource,
     private val queue: TaskQueue,
     private val republishAfter: Duration = Duration.ofSeconds(30),
-    @Suppress("unused") private val retryDelay: RetryDelay = RetryDelay.DEFAULT, // used from packet B
+    private val retryDelay: RetryDelay = RetryDelay.DEFAULT,
 ) {
     private val log = LoggerFactory.getLogger(SchedulerTick::class.java)
     private val dags = DagRepository(dataSource)
@@ -88,16 +88,22 @@ class SchedulerTick(
             } else {
                 TaskState.DEAD_LETTERED
             }
-            runs.transitionTask(run.id, task.taskName, TaskState.FAILED, next)
+            val delay = if (next == TaskState.QUEUED) retryDelay.after(task.attempt) else Duration.ZERO
+            runs.transitionTask(run.id, task.taskName, TaskState.FAILED, next, delay)
         }
 
         for (task in definition.readyTasks(runs.taskStates(run.id))) {
             runs.transitionTask(run.id, task.name, TaskState.PENDING, TaskState.QUEUED)
         }
 
-        RunOutcome.of(definition, runs.taskStates(run.id))?.let { outcome ->
+        val states = runs.taskStates(run.id)
+        RunOutcome.of(definition, states)?.let { outcome ->
             runs.transitionRun(run.id, RunState.RUNNING, outcome)
             log.info("run {} of '{}' finished: {}", run.id, run.dagName, outcome)
+            val blocked = RunOutcome.blockedTasks(definition, states)
+            if (blocked.isNotEmpty()) {
+                log.warn("run {}: tasks never run because a dependency was dead-lettered: {}", run.id, blocked)
+            }
         }
     }
 }

@@ -97,3 +97,16 @@ Attach this file only to sessions that need the history (for example S4 builds o
 - S4: a failed renewal never aborts the handler or skips the finish; the fenced finish decides. A handler throwable
   fails the task except `VirtualMachineError`, which stays fatal. Supersedes the S3 stopgap, single-worker lock and
   Postgres polling handoff.
+- S5: retry backoff is 5s after the first failed attempt, doubling to 60s, scheduler-wide
+  (`baton.scheduler.retry-initial` / `retry-max`), not per task, so definition hashes do not change. No jitter. It is
+  stored as `task_run.not_before`, set from NOW() in the FAILED -> QUEUED statement. The claim enforces it, so a
+  duplicate or early message does nothing; publishing also skips the task until it is due.
+- S5: a lease reclaim does not back off. The lease TTL has already delayed the task, and `maxRetries` bounds a task
+  that keeps killing workers.
+- S5: a failure cause lives on the log row (`transition_log.cause`), so each attempt keeps its own. It is written in
+  the same statement as the transition: the handler's throwable or "no handler" on RUNNING -> FAILED, and "lease
+  expired" on every reclaim. NULL otherwise. The repository cuts it to 2000 characters.
+- S5: the chaos test kills a child JVM running a real `WorkerLoop`, not the packaged worker jar. Its duplicate-write
+  proof covers an upsert in a test handler; pipeline writes are S6's to prove and fence.
+- S5: `phase2-done` covers the definition-of-done sentence of §9 Phase 2 only. The two-source pipeline and dead-letter
+  handling of malformed data, also listed under Phase 2, are S6.

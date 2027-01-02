@@ -77,7 +77,9 @@ class RunRepository(private val dataSource: DataSource) {
 
     /**
      * Moves one task [from] -> [to] if, and only if, it is still in [from] (and the retry guard allows it).
-     * FAILED -> QUEUED increments `attempt` in the same statement. Returns the row after the move.
+     * FAILED -> QUEUED increments `attempt` in the same statement and, if [retryDelay] is not zero, sets
+     * `not_before` to NOW() + [retryDelay]: until then the task can be neither claimed nor published.
+     * Returns the row after the move.
      * Only for moves without a lease: PENDING -> QUEUED and the two edges out of FAILED.
      *
      * @throws dev.baton.core.dag.IllegalTransitionException the edge is not in the state machine (no DB call)
@@ -91,12 +93,17 @@ class RunRepository(private val dataSource: DataSource) {
         taskName: String,
         from: TaskState,
         to: TaskState,
-        @Suppress("UNUSED_PARAMETER") retryDelay: Duration = Duration.ZERO, // used from packet B
+        retryDelay: Duration = Duration.ZERO,
     ): TaskRunRecord {
         TaskTransitions.requireLegal(from, to)
         if (TaskTransitions.needsLease(from)) {
             throw LeaseRequiredException("$from -> $to needs a lease: use claim, start, complete or reclaimExpired")
         }
+        val isRetry = from == TaskState.FAILED && to == TaskState.QUEUED
+        require(!retryDelay.isNegative && (isRetry || retryDelay.isZero)) {
+            "a retry delay must be non-negative and applies to FAILED -> QUEUED only, got $retryDelay for $from -> $to"
+        }
+        val delayed = !retryDelay.isZero
         return dataSource.transaction { conn ->
             val guard = when {
                 from == TaskState.FAILED && to == TaskState.QUEUED -> " AND t.attempt <= d.max_retries"
@@ -105,10 +112,11 @@ class RunRepository(private val dataSource: DataSource) {
             }
             val attemptDelta = TaskTransitions.attemptAfter(from, to, 0)
             val unpublish = if (to == TaskState.QUEUED) ", published_at = NULL" else ""
+            val backoff = if (delayed) ", not_before = NOW() + ? * interval '1 millisecond'" else ""
             val sql = """
                 WITH upd AS (
                     UPDATE task_run t
-                       SET state = ?, attempt = t.attempt + ?, updated_at = NOW()$unpublish
+                       SET state = ?, attempt = t.attempt + ?, updated_at = NOW()$unpublish$backoff
                       FROM dag_version_task d
                      WHERE t.run_id = ? AND t.task_name = ? AND t.state = ?
                        AND d.version_id = t.version_id AND d.name = t.task_name$guard
@@ -119,13 +127,15 @@ class RunRepository(private val dataSource: DataSource) {
                 RETURNING attempt
             """.trimIndent()
             val attempt = conn.prepareStatement(sql).use { ps ->
-                ps.setString(1, to.name)
-                ps.setInt(2, attemptDelta)
-                ps.setObject(3, runId)
-                ps.setString(4, taskName)
-                ps.setString(5, from.name)
-                ps.setString(6, from.name)
-                ps.setString(7, to.name)
+                var i = 0
+                ps.setString(++i, to.name)
+                ps.setInt(++i, attemptDelta)
+                if (delayed) ps.setLong(++i, retryDelay.toMillis())
+                ps.setObject(++i, runId)
+                ps.setString(++i, taskName)
+                ps.setString(++i, from.name)
+                ps.setString(++i, from.name)
+                ps.setString(++i, to.name)
                 ps.executeQuery().use { rs -> if (rs.next()) rs.getInt(1) else null }
             } ?: throw diagnoseTask(conn, runId, taskName, from, to)
             TaskRunRecord(runId, taskName, to, attempt)
@@ -164,8 +174,8 @@ class RunRepository(private val dataSource: DataSource) {
     // --- Leases (S4). The lease is columns on task_run, so state and token are checked on one locked row. ---
 
     /**
-     * QUEUED -> LEASED with the next fencing token, only in a RUNNING run. Null if the task is not claimable
-     * (a duplicate or stale wake-up), and then nothing is written. The run's state is read but not locked.
+     * QUEUED -> LEASED with the next fencing token, only in a RUNNING run and not before a retry's `not_before`.
+     * Null if the task is not claimable (a duplicate, early or stale wake-up), and then nothing is written. The run's state is read but not locked.
      */
     fun claim(runId: UUID, taskName: String, owner: String, ttl: Duration): Lease? = dataSource.transaction { conn ->
         val sql = """
@@ -176,6 +186,7 @@ class RunRepository(private val dataSource: DataSource) {
                   FROM dag_run r JOIN dag_version v ON v.id = r.version_id
                  WHERE t.run_id = ? AND t.task_name = ? AND t.state = 'QUEUED'
                    AND r.id = t.run_id AND r.state = 'RUNNING'
+                   AND (t.not_before IS NULL OR t.not_before <= NOW())
                 RETURNING t.run_id, t.task_name, t.attempt, t.fencing_token, v.dag_name
             ), logged AS (
                 INSERT INTO transition_log (entity, run_id, task_name, from_state, to_state, attempt, fencing_token)
@@ -204,20 +215,30 @@ class RunRepository(private val dataSource: DataSource) {
     /**
      * RUNNING -> SUCCEEDED or FAILED under [lease]. Accepted while the token is current, even after the TTL:
      * until the reaper takes the task back, nobody else has been granted it. @throws StaleLeaseException
+     *
+     * [cause] is logged with a FAILED result, in the same statement, cut to [MAX_CAUSE_LENGTH]. It is
+     * ignored for SUCCEEDED.
      */
     fun complete(
         lease: Lease,
         result: TaskState,
-        @Suppress("UNUSED_PARAMETER") cause: String? = null, // stored from packet B
+        cause: String? = null,
     ) {
         require(result == TaskState.SUCCEEDED || result == TaskState.FAILED) {
             "a task can only complete as SUCCEEDED or FAILED, not $result"
         }
-        moveUnderLease(lease, TaskState.RUNNING, result)
+        val stored = if (result == TaskState.FAILED) cause?.let(::storable) else null
+        moveUnderLease(lease, TaskState.RUNNING, result, stored)
+    }
+
+    /** Postgres text cannot hold NUL, and the cut must not leave half of a surrogate pair. */
+    private fun storable(cause: String): String {
+        val cut = cause.replace("\u0000", "").take(MAX_CAUSE_LENGTH)
+        return if (cut.isNotEmpty() && cut.last().isHighSurrogate()) cut.dropLast(1) else cut
     }
 
     /** One statement: token check, transition and log row. */
-    private fun moveUnderLease(lease: Lease, from: TaskState, to: TaskState) {
+    private fun moveUnderLease(lease: Lease, from: TaskState, to: TaskState, cause: String? = null) {
         TaskTransitions.requireLegal(from, to)
         val release = if (to == TaskState.RUNNING) "" else ", lease_owner = NULL, lease_expires_at = NULL"
         dataSource.transaction { conn ->
@@ -227,8 +248,9 @@ class RunRepository(private val dataSource: DataSource) {
                      WHERE run_id = ? AND task_name = ? AND state = ? AND fencing_token = ?
                     RETURNING run_id, task_name, attempt, fencing_token
                 )
-                INSERT INTO transition_log (entity, run_id, task_name, from_state, to_state, attempt, fencing_token)
-                SELECT 'TASK', run_id, task_name, ?, ?, attempt, fencing_token FROM upd
+                INSERT INTO transition_log
+                    (entity, run_id, task_name, from_state, to_state, attempt, fencing_token, cause)
+                SELECT 'TASK', run_id, task_name, ?, ?, attempt, fencing_token, ? FROM upd
                 RETURNING id
             """.trimIndent()
             val won = conn.prepareStatement(sql).use { ps ->
@@ -239,6 +261,7 @@ class RunRepository(private val dataSource: DataSource) {
                 ps.setLong(5, lease.fencingToken)
                 ps.setString(6, from.name)
                 ps.setString(7, to.name)
+                ps.setString(8, cause)
                 ps.executeQuery().use { rs -> rs.next() }
             }
             if (!won) throw diagnoseLease(conn, lease, "$from -> $to")
@@ -275,6 +298,7 @@ class RunRepository(private val dataSource: DataSource) {
      *
      * LEASED -> QUEUED spends no attempt. RUNNING -> QUEUED spends one; with none left it is RUNNING -> FAILED
      * and the normal dead-letter rule applies. The token is not changed: the next claim increments it.
+     * A reclaimed task is claimable at once (no backoff), and the log row's cause is [LEASE_EXPIRED_CAUSE].
      */
     fun reclaimExpired(task: TaskRef): TaskState? = dataSource.transaction { conn ->
         val sql = """
@@ -293,27 +317,33 @@ class RunRepository(private val dataSource: DataSource) {
                                     THEN 'FAILED' ELSE 'QUEUED' END,
                        attempt = old.attempt + CASE WHEN old.state = 'RUNNING' AND old.attempt <= old.max_retries
                                                     THEN 1 ELSE 0 END,
-                       lease_owner = NULL, lease_expires_at = NULL, published_at = NULL, updated_at = NOW()
+                       lease_owner = NULL, lease_expires_at = NULL, published_at = NULL, not_before = NULL,
+                       updated_at = NOW()
                   FROM old
                  WHERE t.run_id = old.run_id AND t.task_name = old.task_name
                 RETURNING t.run_id, t.task_name, old.state AS from_state, t.state AS to_state,
                           t.attempt, t.fencing_token
             ), logged AS (
-                INSERT INTO transition_log (entity, run_id, task_name, from_state, to_state, attempt, fencing_token)
-                SELECT 'TASK', run_id, task_name, from_state, to_state, attempt, fencing_token FROM upd
+                INSERT INTO transition_log
+                    (entity, run_id, task_name, from_state, to_state, attempt, fencing_token, cause)
+                SELECT 'TASK', run_id, task_name, from_state, to_state, attempt, fencing_token, ? FROM upd
             )
             SELECT to_state FROM upd
         """.trimIndent()
         conn.prepareStatement(sql).use { ps ->
             ps.setObject(1, task.runId)
             ps.setString(2, task.taskName)
+            ps.setString(3, LEASE_EXPIRED_CAUSE)
             ps.executeQuery().use { rs -> if (rs.next()) TaskState.valueOf(rs.getString(1)) else null }
         }
     }
 
-    /** QUEUED tasks of RUNNING runs never published, or last published at least [republishAfter] ago. */
+    /**
+     * QUEUED tasks of RUNNING runs never published, or last published at least [republishAfter] ago.
+     * A retry still inside its backoff is not due.
+     */
     fun dueForPublish(republishAfter: Duration): List<TaskRef> = taskRefs(
-        "t.state = 'QUEUED' AND " +
+        "t.state = 'QUEUED' AND (t.not_before IS NULL OR t.not_before <= NOW()) AND " +
                 "(t.published_at IS NULL OR t.published_at <= NOW() - ? * interval '1 millisecond')",
         republishAfter.toMillis(),
     )
@@ -418,7 +448,7 @@ class RunRepository(private val dataSource: DataSource) {
     /** The run's accepted transitions, oldest first. */
     fun transitionLog(runId: UUID): List<TransitionLogEntry> = dataSource.connection.use { conn ->
         conn.prepareStatement(
-            "SELECT id, entity, run_id, task_name, from_state, to_state, attempt, occurred_at, fencing_token " +
+            "SELECT id, entity, run_id, task_name, from_state, to_state, attempt, occurred_at, fencing_token, cause " +
                     "FROM transition_log WHERE run_id = ? ORDER BY id",
         ).use { ps ->
             ps.setObject(1, runId)
@@ -440,6 +470,7 @@ class RunRepository(private val dataSource: DataSource) {
             attempt = attempt,
             at = rs.getObject(8, OffsetDateTime::class.java),
             fencingToken = fencingToken,
+            cause = rs.getString(10),
         )
     }
 
