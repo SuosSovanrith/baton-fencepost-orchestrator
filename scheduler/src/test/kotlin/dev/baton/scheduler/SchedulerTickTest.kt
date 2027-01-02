@@ -228,6 +228,38 @@ class SchedulerTickTest : FunSpec({
         sql.isPublished(id, "ingest") shouldBe true
     }
 
+    test("one expired lease that cannot be reclaimed does not block the others") {
+        val id = newRun(fork)
+        val tick = newTick()
+        tick.tick()
+        for (task in listOf("left", "right")) {
+            runs.claim(id, task, "gone", Duration.ofHours(1)).shouldNotBeNull()
+            sql.expireLease(id, task)
+        }
+        // "left" is reclaimed first (declaration order); make its statement fail.
+        sql.update(
+            "CREATE FUNCTION refuse_left() RETURNS trigger LANGUAGE plpgsql AS " +
+                    "'BEGIN RAISE EXCEPTION ''refused by the test''; END'",
+        )
+        sql.update(
+            "CREATE TRIGGER refuse_left BEFORE UPDATE ON task_run FOR EACH ROW " +
+                    "WHEN (OLD.task_name = 'left' AND OLD.state = 'LEASED') EXECUTE FUNCTION refuse_left()",
+        )
+        try {
+            tick.tick()
+
+            runs.getTask(id, "left")!!.state shouldBe TaskState.LEASED
+            runs.getTask(id, "right")!!.state shouldBe TaskState.QUEUED
+        } finally {
+            sql.update("DROP TRIGGER refuse_left ON task_run")
+            sql.update("DROP FUNCTION refuse_left()")
+        }
+
+        tick.tick()
+
+        runs.getTask(id, "left")!!.state shouldBe TaskState.QUEUED
+    }
+
     test("startup syncs, and creates a run only when a trigger is given") {
         SchedulerStartup.run(pool, Dags.all, "") shouldBe null
         sql.count("dag_run") shouldBe 0L

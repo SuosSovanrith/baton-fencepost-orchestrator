@@ -5,13 +5,21 @@ import java.time.Duration
 /**
  * Doubling delay from [initial] up to [max]. [next] advances and returns the delay to wait now;
  * [current] is the last one returned, zero after [reset]. Not thread-safe.
- *
- * S4 scaffolding: does nothing yet.
  */
 class Backoff(private val initial: Duration, private val max: Duration) {
-    val current: Duration = Duration.ZERO
+    init {
+        require(initial > Duration.ZERO && max >= initial) { "need 0 < initial <= max, got $initial and $max" }
+    }
 
-    fun next(): Duration = Duration.ZERO
+    var current: Duration = Duration.ZERO
+        private set
 
-    fun reset() {}
+    fun next(): Duration {
+        current = if (current.isZero) initial else minOf(current.multipliedBy(2), max)
+        return current
+    }
+
+    fun reset() {
+        current = Duration.ZERO
+    }
 }

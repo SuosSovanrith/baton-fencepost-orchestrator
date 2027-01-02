@@ -21,14 +21,6 @@ data class TaskRunRecord(
     val attempt: Int,
 )
 
-/** A task a worker may act on, with the DAG name needed to find its handler. */
-data class WorkItem(
-    val runId: UUID,
-    val dagName: String,
-    val taskName: String,
-    val state: TaskState,
-)
-
 enum class TransitionEntity { RUN, TASK }
 
 /**

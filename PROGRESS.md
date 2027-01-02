@@ -11,7 +11,7 @@ One slice per session. Commit to `main` only when `./gradlew check` is green.
 | S1 | DAG model, Kotlin DSL, dependency resolution, cycle detection (pure Kotlin in `core`, no DB) | §14, §6.1 | Tests-led | Done (gate green) |
 | S2 | Postgres schema + persistence + task/DAG-run state transitions (illegal transitions rejected, state survives restart). Two packets: **A** pure rules + V1 migration + `DagRepository.sync`; **B** run lifecycle, guarded transitions, transition log, race + restart tests | §6.1, §6.2, DD-5 | Tests-led (Testcontainers) | Done (gate green) |
 | S3 | Single scheduler + one worker + 3-task DAG end to end. **Phase 1 DoD:** runs end to end, transitions visible in Postgres, survives mid-run restart | §9 Phase 1 | Alongside | Done (gate green; `phase1-done` tagged) |
-| S4 | Redis Streams, multiple workers, leases + heartbeats + fencing tokens (jOOQ/JDBC): stale-token write rejected, expired lease reclaimed | §6.3, DD-5 | Red-green | Not started |
+| S4 | Redis Streams, multiple workers, leases + heartbeats + fencing tokens (jOOQ/JDBC): stale-token write rejected, expired lease reclaimed | §6.3, DD-5 | Red-green | Packet B implemented; gate not yet run |
 | S5 | Retries/backoff, dead-letter handling, worker-kill chaos test. **Phase 2 DoD:** kill a worker mid-task, another completes it, no duplicate writes | §9 Phase 2, §11 | Red-green (chaos test first) | Not started |
 | S6 | Weather + OpenAQ ingestors, transform, store (TimescaleDB, natural-key UPSERTs), quarantine | §10, §14 | Alongside | Not started |
 | S7 | API: JWT auth, three roles, `@PreAuthorize`, audit log, status + data-serving endpoints (DD-2) | DD-2, §9 Phase 3 | Alongside | Not started |
@@ -24,8 +24,8 @@ Milestone reviews (independent, Template 3) at the end of S3, S5, S8. Tag after 
 (the S3 commit). Decisions made so far are in `docs/decisions.md`.
 
 ## Next
-S4: Redis Streams, multiple workers, leases, heartbeats, fencing tokens. Red-green: packet A is tests only, then packet B.
-Plan first. Attach `docs/decisions.md` to the session (it builds on the S2 and S3 entries).
+S4: run the gate on packet B (branch `s4`), then the two-worker kill check, then merge to `main`.
+After that, S5 (chaos test first).
 
 ## Later
 Parked ideas and reminders. Do not work on these until pulled into a slice.
@@ -35,36 +35,28 @@ Stretch (only after the core ships):
 - Prometheus + Grafana observability; Grafana dashboard.
 - Terraform single VM + remote state (DD-3); check provider free-tier terms right before provisioning.
 
-S4:
-- Replace the polling handoff with `XADD` / `XREADGROUP`. Enqueue cannot be atomic with the state change, so re-publish
-  QUEUED tasks whose message was lost; Postgres stays the source of truth.
-- Remove `WorkerLock` and the orphan rule (`WorkerLoop.failOrphans`); lease expiry replaces them, and fencing tokens are
-  the real defence against an overtaken worker. The expiry reaper must handle each task on its own, so one failing or
-  stale task never blocks the rest (S3 review: `failOrphans` aborts the whole pass on one failure). The untested
-  `ensureHeld` case where another process took the lock (S3 review) goes away with the lock.
-- Add the lease-expiry edge (LEASED/RUNNING -> QUEUED) to `TaskTransitions` (update the "exactly seven edges" test) and
-  decide whether a reclaim spends an attempt. Lease tables arrive by their own migration.
-- Extend `TaskContext` with attempt number and fencing token. Keep the claim query limited to RUNNING runs.
-- Rewrite `WorkerLoopTest` to share one container per spec (S3 review: a second container breaks the convention).
-- Error handling (S4/S5): today an `Error` from a handler halts the worker. Treat non-VM Errors (`NotImplementedError`,
-  `AssertionError`, `LinkageError`) as task failures, keep `VirtualMachineError` fatal, simulate crashes differently.
+From S4:
+- Leases are columns on `task_run` (no lease tables). Dead consumers stay listed in the Redis group (`XGROUP
+  DELCONSUMER` is never called). While all workers are busy, each republish adds a duplicate message.
 
 S5:
 - Blocked-task ("can never run") handling. S2 only classifies them (`RunOutcome.blockedTasks`); S5 owns persisting or
   surfacing them and what the run shows while it settles.
 - Tick tests (S3 review): show that a stale or failing run leaves other runs advancing, and produce `PARTIALLY_FAILED`
   through a two-branch DAG with one dead-lettered branch (the toy DAG is linear).
-- Persist a task failure's cause (S3 only logs it).
+- Persist a task failure's cause (still only logged).
 - The transition table is only enforced inside the repository; nothing stops raw SQL from skipping it (no DB trigger,
   by decision). Revisit if a second writer ever appears.
 
 S5/S7:
+- Expired leases of a CANCELLED run are not reclaimed, so those rows stay LEASED/RUNNING.
 - What cancelling a run does to its non-terminal task rows (S2 only moves the run row). Task transitions do not look at
   the run's state, and run transitions do not check that the tasks agree; the scheduler must enforce both.
 
 S6:
+- Fence pipeline-data writes with the task's fencing token; S4 fences task state only.
 - Verify OpenAQ's current API access/auth requirements before starting.
-- Revisit the §14 DSL for production wiring; give `TaskContext` a run identity / logical time for the ingestors.
+- Revisit the §14 DSL for production wiring; give `TaskContext` a run identity / logical time for the ingestors (needed to compare tokens per task).
 
 S7:
 - Revisit design wording on DAG registration. DD-2/§4/§5 say the API registers DAGs, but pipelines are code-defined
@@ -80,7 +72,7 @@ S8:
 
 Anytime:
 - Handle-based dependency references (typo-proof `dependsOn`) instead of strings.
-- When a module needs them: add jOOQ, JPA, Redis client, web, and security dependencies to that module only.
+- When a module needs them: add jOOQ, JPA, web, and security dependencies to that module only.
 
 ## Decisions
 Not repeated here. See `docs/decisions.md`; append new ones at the bottom.

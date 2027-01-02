@@ -6,7 +6,7 @@
 --   lease_expires_at compared with NOW() only. NULL on a LEASED/RUNNING row (left by S3) counts as expired
 --   published_at     last time a wake-up for this QUEUED task was published; reset to NULL on every entry to QUEUED
 ALTER TABLE task_run
-    ADD COLUMN fencing_token    bigint      NOT NULL DEFAULT 0,
+    ADD COLUMN fencing_token    bigint      NOT NULL DEFAULT 0 CHECK (fencing_token >= 0),
     ADD COLUMN lease_owner      text,
     ADD COLUMN lease_expires_at timestamptz,
     ADD COLUMN published_at     timestamptz;

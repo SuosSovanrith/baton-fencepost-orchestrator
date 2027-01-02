@@ -81,3 +81,19 @@ Attach this file only to sessions that need the history (for example S4 builds o
 - S3: the worker catches `Exception` (task FAILED), never `Error`; an Error halts the process. Database errors are
   logged and polling continues. Shutdown stops claiming and waits up to `baton.worker.shutdown-timeout` (30s).
 - S3: the scheduler caches definitions by `version_id` (versions are immutable).
+- S4: the lease is columns on `task_run` (`fencing_token`, `lease_owner`, `lease_expires_at`), not a lease table, so
+  state and token are checked on one locked row. The claim increments the token in the granting statement. Start,
+  renew and finish require the current token; renewal also needs an unexpired lease; a finish is accepted after the
+  TTL if nobody reclaimed. `transitionTask` refuses all six lease edges (`LeaseRequiredException`).
+- S4: reclaiming LEASED spends no attempt; reclaiming RUNNING spends one, and with none left the task goes
+  RUNNING -> FAILED and dead-letters. So a `maxRetries = 0` task dies on the first worker crash, and a task that
+  kills workers cannot loop for ever. Only tasks of RUNNING runs are reclaimed. A NULL expiry counts as expired.
+- S4: Redis carries wake-ups only, through Jedis behind `TaskQueue` in `core` (stream `baton:tasks`, group
+  `baton-workers`). Only the scheduler publishes: QUEUED tasks with `published_at` NULL (reset on every entry to
+  QUEUED) or older than `baton.scheduler.republish-after`. Workers read one message, claim, XACK + XDEL, then run;
+  idle pending entries are taken over with XAUTOCLAIM. Duplicates are harmless.
+- S4: fencing protects task state only. A late handler can still write its own data; S6 must fence pipeline-data
+  writes (natural-key upserts prevent duplicates, not stale values).
+- S4: a failed renewal never aborts the handler or skips the finish; the fenced finish decides. A handler throwable
+  fails the task except `VirtualMachineError`, which stays fatal. Supersedes the S3 stopgap, single-worker lock and
+  Postgres polling handoff.

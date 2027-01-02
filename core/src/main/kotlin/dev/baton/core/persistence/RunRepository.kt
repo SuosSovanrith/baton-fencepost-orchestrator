@@ -1,5 +1,6 @@
 package dev.baton.core.persistence
 
+import dev.baton.core.dag.LeaseRequiredException
 import dev.baton.core.dag.RunState
 import dev.baton.core.dag.RunTransitions
 import dev.baton.core.dag.TaskState
@@ -69,14 +70,19 @@ class RunRepository(private val dataSource: DataSource) {
     /**
      * Moves one task [from] -> [to] if, and only if, it is still in [from] (and the retry guard allows it).
      * FAILED -> QUEUED increments `attempt` in the same statement. Returns the row after the move.
+     * Only for moves without a lease: PENDING -> QUEUED and the two edges out of FAILED.
      *
      * @throws dev.baton.core.dag.IllegalTransitionException the edge is not in the state machine (no DB call)
      * @throws dev.baton.core.dag.RetryGuardException the edge exists but the task has no retry left / still has one
+     * @throws dev.baton.core.dag.LeaseRequiredException the edge belongs to a lease holder or the reaper (no DB call)
      * @throws StaleTransitionException another writer moved the task first
      * @throws NotFoundException no such run or task
      */
     fun transitionTask(runId: UUID, taskName: String, from: TaskState, to: TaskState): TaskRunRecord {
         TaskTransitions.requireLegal(from, to)
+        if (TaskTransitions.needsLease(from)) {
+            throw LeaseRequiredException("$from -> $to needs a lease: use claim, start, complete or reclaimExpired")
+        }
         return dataSource.transaction { conn ->
             val guard = when {
                 from == TaskState.FAILED && to == TaskState.QUEUED -> " AND t.attempt <= d.max_retries"
@@ -84,10 +90,11 @@ class RunRepository(private val dataSource: DataSource) {
                 else -> ""
             }
             val attemptDelta = TaskTransitions.attemptAfter(from, to, 0)
+            val unpublish = if (to == TaskState.QUEUED) ", published_at = NULL" else ""
             val sql = """
                 WITH upd AS (
                     UPDATE task_run t
-                       SET state = ?, attempt = t.attempt + ?, updated_at = NOW()
+                       SET state = ?, attempt = t.attempt + ?, updated_at = NOW()$unpublish
                       FROM dag_version_task d
                      WHERE t.run_id = ? AND t.task_name = ? AND t.state = ?
                        AND d.version_id = t.version_id AND d.name = t.task_name$guard
@@ -140,30 +147,186 @@ class RunRepository(private val dataSource: DataSource) {
         }
     }
 
-    // --- S4 scaffolding: signatures only. Packet B implements them. ---
+    // --- Leases (S4). The lease is columns on task_run, so state and token are checked on one locked row. ---
 
-    /** QUEUED -> LEASED with the next token, only in a RUNNING run. Null if the task is not claimable. */
-    fun claim(runId: UUID, taskName: String, owner: String, ttl: Duration): Lease? = null
+    /**
+     * QUEUED -> LEASED with the next fencing token, only in a RUNNING run. Null if the task is not claimable
+     * (a duplicate or stale wake-up), and then nothing is written. The run's state is read but not locked.
+     */
+    fun claim(runId: UUID, taskName: String, owner: String, ttl: Duration): Lease? = dataSource.transaction { conn ->
+        val sql = """
+            WITH upd AS (
+                UPDATE task_run t
+                   SET state = 'LEASED', fencing_token = t.fencing_token + 1, lease_owner = ?,
+                       lease_expires_at = NOW() + ? * interval '1 millisecond', updated_at = NOW()
+                  FROM dag_run r JOIN dag_version v ON v.id = r.version_id
+                 WHERE t.run_id = ? AND t.task_name = ? AND t.state = 'QUEUED'
+                   AND r.id = t.run_id AND r.state = 'RUNNING'
+                RETURNING t.run_id, t.task_name, t.attempt, t.fencing_token, v.dag_name
+            ), logged AS (
+                INSERT INTO transition_log (entity, run_id, task_name, from_state, to_state, attempt, fencing_token)
+                SELECT 'TASK', run_id, task_name, 'QUEUED', 'LEASED', attempt, fencing_token FROM upd
+            )
+            SELECT dag_name, attempt, fencing_token FROM upd
+        """.trimIndent()
+        conn.prepareStatement(sql).use { ps ->
+            ps.setString(1, owner)
+            ps.setLong(2, ttl.toMillis())
+            ps.setObject(3, runId)
+            ps.setString(4, taskName)
+            ps.executeQuery().use { rs ->
+                if (rs.next()) {
+                    Lease(runId, rs.getString(1), taskName, rs.getInt(2), rs.getLong(3), owner)
+                } else {
+                    null
+                }
+            }
+        }
+    }
 
-    /** LEASED -> RUNNING. @throws StaleLeaseException */
-    fun start(lease: Lease) {}
+    /** LEASED -> RUNNING under [lease]. @throws StaleLeaseException */
+    fun start(lease: Lease) = moveUnderLease(lease, TaskState.LEASED, TaskState.RUNNING)
 
-    /** Pushes expiry to NOW() + [ttl]. Refused once expired. @throws StaleLeaseException */
-    fun renew(lease: Lease, ttl: Duration) {}
+    /**
+     * RUNNING -> SUCCEEDED or FAILED under [lease]. Accepted while the token is current, even after the TTL:
+     * until the reaper takes the task back, nobody else has been granted it. @throws StaleLeaseException
+     */
+    fun complete(lease: Lease, result: TaskState) {
+        require(result == TaskState.SUCCEEDED || result == TaskState.FAILED) {
+            "a task can only complete as SUCCEEDED or FAILED, not $result"
+        }
+        moveUnderLease(lease, TaskState.RUNNING, result)
+    }
 
-    /** RUNNING -> SUCCEEDED or FAILED. Accepted while the token is current. @throws StaleLeaseException */
-    fun complete(lease: Lease, result: TaskState) {}
+    /** One statement: token check, transition and log row. */
+    private fun moveUnderLease(lease: Lease, from: TaskState, to: TaskState) {
+        TaskTransitions.requireLegal(from, to)
+        val release = if (to == TaskState.RUNNING) "" else ", lease_owner = NULL, lease_expires_at = NULL"
+        dataSource.transaction { conn ->
+            val sql = """
+                WITH upd AS (
+                    UPDATE task_run SET state = ?, updated_at = NOW()$release
+                     WHERE run_id = ? AND task_name = ? AND state = ? AND fencing_token = ?
+                    RETURNING run_id, task_name, attempt, fencing_token
+                )
+                INSERT INTO transition_log (entity, run_id, task_name, from_state, to_state, attempt, fencing_token)
+                SELECT 'TASK', run_id, task_name, ?, ?, attempt, fencing_token FROM upd
+                RETURNING id
+            """.trimIndent()
+            val won = conn.prepareStatement(sql).use { ps ->
+                ps.setString(1, to.name)
+                ps.setObject(2, lease.runId)
+                ps.setString(3, lease.taskName)
+                ps.setString(4, from.name)
+                ps.setLong(5, lease.fencingToken)
+                ps.setString(6, from.name)
+                ps.setString(7, to.name)
+                ps.executeQuery().use { rs -> rs.next() }
+            }
+            if (!won) throw diagnoseLease(conn, lease, "$from -> $to")
+        }
+    }
 
-    /** LEASED or RUNNING tasks of RUNNING runs whose lease has expired. */
-    fun expiredLeases(): List<TaskRef> = emptyList()
+    /** Pushes expiry to NOW() + [ttl]. Needs the current token and an unexpired lease. @throws StaleLeaseException */
+    fun renew(lease: Lease, ttl: Duration) {
+        dataSource.transaction { conn ->
+            val sql = """
+                UPDATE task_run SET lease_expires_at = NOW() + ? * interval '1 millisecond'
+                 WHERE run_id = ? AND task_name = ? AND fencing_token = ?
+                   AND state IN ('LEASED', 'RUNNING') AND lease_expires_at > NOW()
+            """.trimIndent()
+            val renewed = conn.prepareStatement(sql).use { ps ->
+                ps.setLong(1, ttl.toMillis())
+                ps.setObject(2, lease.runId)
+                ps.setString(3, lease.taskName)
+                ps.setLong(4, lease.fencingToken)
+                ps.executeUpdate() == 1
+            }
+            if (!renewed) throw diagnoseLease(conn, lease, "renewal")
+        }
+    }
 
-    /** Takes back one expired lease. Returns the new state, or null if it was not expired (any more). */
-    fun reclaimExpired(task: TaskRef): TaskState? = null
+    /** LEASED or RUNNING tasks of RUNNING runs whose lease has expired (a missing expiry counts as expired). */
+    fun expiredLeases(): List<TaskRef> = taskRefs(
+        "t.state IN ('LEASED', 'RUNNING') AND (t.lease_expires_at IS NULL OR t.lease_expires_at <= NOW())",
+    )
+
+    /**
+     * Takes back one expired lease in one statement and returns the new state, or null if there was nothing
+     * to take back (for example a renewal got there first).
+     *
+     * LEASED -> QUEUED spends no attempt. RUNNING -> QUEUED spends one; with none left it is RUNNING -> FAILED
+     * and the normal dead-letter rule applies. The token is not changed: the next claim increments it.
+     */
+    fun reclaimExpired(task: TaskRef): TaskState? = dataSource.transaction { conn ->
+        val sql = """
+            WITH old AS (
+                SELECT t.run_id, t.task_name, t.state, t.attempt, d.max_retries
+                  FROM task_run t
+                  JOIN dag_run r ON r.id = t.run_id
+                  JOIN dag_version_task d ON d.version_id = t.version_id AND d.name = t.task_name
+                 WHERE t.run_id = ? AND t.task_name = ? AND r.state = 'RUNNING'
+                   AND t.state IN ('LEASED', 'RUNNING')
+                   AND (t.lease_expires_at IS NULL OR t.lease_expires_at <= NOW())
+                   FOR UPDATE OF t
+            ), upd AS (
+                UPDATE task_run t
+                   SET state = CASE WHEN old.state = 'RUNNING' AND old.attempt > old.max_retries
+                                    THEN 'FAILED' ELSE 'QUEUED' END,
+                       attempt = old.attempt + CASE WHEN old.state = 'RUNNING' AND old.attempt <= old.max_retries
+                                                    THEN 1 ELSE 0 END,
+                       lease_owner = NULL, lease_expires_at = NULL, published_at = NULL, updated_at = NOW()
+                  FROM old
+                 WHERE t.run_id = old.run_id AND t.task_name = old.task_name
+                RETURNING t.run_id, t.task_name, old.state AS from_state, t.state AS to_state,
+                          t.attempt, t.fencing_token
+            ), logged AS (
+                INSERT INTO transition_log (entity, run_id, task_name, from_state, to_state, attempt, fencing_token)
+                SELECT 'TASK', run_id, task_name, from_state, to_state, attempt, fencing_token FROM upd
+            )
+            SELECT to_state FROM upd
+        """.trimIndent()
+        conn.prepareStatement(sql).use { ps ->
+            ps.setObject(1, task.runId)
+            ps.setString(2, task.taskName)
+            ps.executeQuery().use { rs -> if (rs.next()) TaskState.valueOf(rs.getString(1)) else null }
+        }
+    }
 
     /** QUEUED tasks of RUNNING runs never published, or last published at least [republishAfter] ago. */
-    fun dueForPublish(republishAfter: Duration): List<TaskRef> = emptyList()
+    fun dueForPublish(republishAfter: Duration): List<TaskRef> = taskRefs(
+        "t.state = 'QUEUED' AND " +
+                "(t.published_at IS NULL OR t.published_at <= NOW() - ? * interval '1 millisecond')",
+        republishAfter.toMillis(),
+    )
 
-    fun markPublished(task: TaskRef) {}
+    /** Records a publish. Does nothing unless the task is still QUEUED. */
+    fun markPublished(task: TaskRef) {
+        dataSource.connection.use { conn ->
+            conn.prepareStatement(
+                "UPDATE task_run SET published_at = NOW() WHERE run_id = ? AND task_name = ? AND state = 'QUEUED'",
+            ).use { ps ->
+                ps.setObject(1, task.runId)
+                ps.setString(2, task.taskName)
+                ps.executeUpdate()
+            }
+        }
+    }
+
+    /** Tasks of RUNNING runs, oldest run first, then declaration order. [filter] is a constant, never input. */
+    private fun taskRefs(filter: String, vararg params: Long): List<TaskRef> = dataSource.connection.use { conn ->
+        conn.prepareStatement(
+            "SELECT t.run_id, t.task_name FROM task_run t " +
+                    "JOIN dag_run r ON r.id = t.run_id " +
+                    "JOIN dag_version_task d ON d.version_id = t.version_id AND d.name = t.task_name " +
+                    "WHERE r.state = 'RUNNING' AND $filter ORDER BY r.created_at, r.id, d.ordinal",
+        ).use { ps ->
+            params.forEachIndexed { i, value -> ps.setLong(i + 1, value) }
+            ps.executeQuery().use { rs ->
+                buildList { while (rs.next()) add(TaskRef(rs.getObject(1, UUID::class.java), rs.getString(2))) }
+            }
+        }
+    }
 
     fun getRun(runId: UUID): RunRecord? = dataSource.connection.use { conn ->
         conn.prepareStatement(
@@ -210,46 +373,6 @@ class RunRepository(private val dataSource: DataSource) {
         }
     }
 
-    /**
-     * The next task a worker should execute, or null. Only tasks of RUNNING runs. A LEASED task (claimed but
-     * never started) comes before any QUEUED one; then oldest run, then declaration order.
-     *
-     * This is only a read. The claim itself is the guarded QUEUED -> LEASED transition.
-     */
-    fun claimableTask(): WorkItem? = workItems(
-        "t.state IN ('LEASED', 'QUEUED')",
-        "(t.state = 'LEASED') DESC, r.created_at, r.id, d.ordinal LIMIT 1",
-    ).firstOrNull()
-
-    /** Every RUNNING task of a RUNNING run, in the same deterministic order. */
-    fun runningTasks(): List<WorkItem> = workItems("t.state = 'RUNNING'", "r.created_at, r.id, d.ordinal")
-
-    /** [filter] and [order] are constants from this class, never input. */
-    private fun workItems(filter: String, order: String): List<WorkItem> = dataSource.connection.use { conn ->
-        conn.prepareStatement(
-            "SELECT t.run_id, v.dag_name, t.task_name, t.state FROM task_run t " +
-                    "JOIN dag_run r ON r.id = t.run_id " +
-                    "JOIN dag_version v ON v.id = t.version_id " +
-                    "JOIN dag_version_task d ON d.version_id = t.version_id AND d.name = t.task_name " +
-                    "WHERE r.state = 'RUNNING' AND $filter ORDER BY $order",
-        ).use { ps ->
-            ps.executeQuery().use { rs ->
-                buildList {
-                    while (rs.next()) {
-                        add(
-                            WorkItem(
-                                rs.getObject(1, UUID::class.java),
-                                rs.getString(2),
-                                rs.getString(3),
-                                TaskState.valueOf(rs.getString(4)),
-                            ),
-                        )
-                    }
-                }
-            }
-        }
-    }
-
     fun getTask(runId: UUID, taskName: String): TaskRunRecord? =
         tasks(runId).firstOrNull { it.taskName == taskName }
 
@@ -277,7 +400,7 @@ class RunRepository(private val dataSource: DataSource) {
     /** The run's accepted transitions, oldest first. */
     fun transitionLog(runId: UUID): List<TransitionLogEntry> = dataSource.connection.use { conn ->
         conn.prepareStatement(
-            "SELECT id, entity, run_id, task_name, from_state, to_state, attempt, occurred_at " +
+            "SELECT id, entity, run_id, task_name, from_state, to_state, attempt, occurred_at, fencing_token " +
                     "FROM transition_log WHERE run_id = ? ORDER BY id",
         ).use { ps ->
             ps.setObject(1, runId)
@@ -288,6 +411,7 @@ class RunRepository(private val dataSource: DataSource) {
     private fun readLogEntry(rs: ResultSet): TransitionLogEntry {
         val taskName = rs.getString(4)
         val attempt = rs.getInt(7).takeUnless { rs.wasNull() }
+        val fencingToken = rs.getLong(9).takeUnless { rs.wasNull() }
         return TransitionLogEntry(
             id = rs.getLong(1),
             entity = TransitionEntity.valueOf(rs.getString(2)),
@@ -297,6 +421,7 @@ class RunRepository(private val dataSource: DataSource) {
             to = rs.getString(6),
             attempt = attempt,
             at = rs.getObject(8, OffsetDateTime::class.java),
+            fencingToken = fencingToken,
         )
     }
 
@@ -337,6 +462,31 @@ class RunRepository(private val dataSource: DataSource) {
                 seen.state,
                 "task '$taskName' of run $runId changed concurrently while $from -> $to was being applied; retry",
             )
+    }
+
+    /** Called only after a lease-guarded UPDATE matched no row. */
+    private fun diagnoseLease(conn: Connection, lease: Lease, write: String): Throwable {
+        val sql = "SELECT state, fencing_token FROM task_run WHERE run_id = ? AND task_name = ?"
+        return conn.prepareStatement(sql).use { ps ->
+            ps.setObject(1, lease.runId)
+            ps.setString(2, lease.taskName)
+            ps.executeQuery().use { rs ->
+                if (!rs.next()) {
+                    NotFoundException("task '${lease.taskName}' of run ${lease.runId} not found")
+                } else {
+                    val state = TaskState.valueOf(rs.getString(1))
+                    val current = rs.getLong(2)
+                    StaleLeaseException(
+                        lease.task,
+                        lease.fencingToken,
+                        current,
+                        state,
+                        "$write of task '${lease.taskName}' of run ${lease.runId} refused: " +
+                                "token ${lease.fencingToken}, current token $current, state $state",
+                    )
+                }
+            }
+        }
     }
 
     private fun diagnoseRun(conn: Connection, runId: UUID, from: RunState): Throwable {

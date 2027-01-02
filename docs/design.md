@@ -73,6 +73,9 @@ Build a minimal distributed task-orchestration engine, then run a real multi-sou
 PENDING → QUEUED → LEASED → RUNNING → SUCCEEDED
                                     ↘ FAILED → (retries remaining?) → QUEUED (retry)
                                              → (no retries remaining) → DEAD_LETTERED
+
+Lease expiry:  LEASED  → QUEUED   (spends no attempt: the handler never started)
+               RUNNING → QUEUED   (spends one attempt; with none left it is RUNNING → FAILED instead)
 ```
 Transitions are automatic, driven by scheduler decisions, worker results, timers, and lease expiry.
 
@@ -87,11 +90,11 @@ CREATED → RUNNING → SUCCEEDED
 **6.3 Lease state (task claiming), including the "zombie worker" problem:**
 ```
 ACTIVE → (heartbeat renewed on schedule) → ACTIVE
-       → (heartbeat missed past timeout) → EXPIRED → RECLAIMED by a different worker
+       → (heartbeat missed past timeout) → EXPIRED → RECLAIMED (task re-queued; any live worker may claim it)
 ```
 **The subtle bug:** a worker's heartbeat can stop *without the worker being dead* (it may be slow or network-partitioned). If its lease expires and another worker reclaims the task, but the original "zombie" later finishes and writes its result, two workers could write the same task's outcome.
 
-**The fix: fencing tokens.** Every lease grant carries a monotonically increasing number. Every write to shared state includes the token it was issued under. The storage layer rejects any write carrying a token lower than the highest already accepted for that task, so a late zombie's stale write is rejected in favor of the holder of the current lease.
+**The fix: fencing tokens.** Every lease grant carries a monotonically increasing number. Every write to shared state includes the token it was issued under, and the storage layer requires the **current** token: the last one granted for that task. "Reject anything lower than the highest token already accepted" is not enough, because a zombie can write before the new holder has written anything; at that moment its old token is still the highest one accepted. A write with the current token is accepted even after the TTL if nobody has reclaimed the task, whereas renewal needs an unexpired lease. In S4 this protects **task state** only; writes of pipeline data are not fenced until S6.
 
 **6.4 Scheduler leadership lease (stretch, Section 12).** If built, the same primitive is reused at a different level:
 ```

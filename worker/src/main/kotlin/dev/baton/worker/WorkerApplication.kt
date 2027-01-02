@@ -55,6 +55,9 @@ class WorkerApplication {
         @Value("\${baton.worker.lease-ttl:30s}") leaseTtl: Duration,
         @Value("\${baton.worker.heartbeat-interval:10s}") heartbeatInterval: Duration,
     ): PollingLoop {
+        require(heartbeatInterval > Duration.ZERO && heartbeatInterval < leaseTtl) {
+            "baton.worker.heartbeat-interval ($heartbeatInterval) must be positive and below lease-ttl ($leaseTtl)"
+        }
         val host = InetAddress.getLocalHost().hostName
         val id = "$host-${ProcessHandle.current().pid()}-${UUID.randomUUID().toString().take(8)}"
         val settings = WorkerSettings(id, leaseTtl = leaseTtl, heartbeatInterval = heartbeatInterval)

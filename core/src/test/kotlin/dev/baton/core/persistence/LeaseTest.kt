@@ -245,4 +245,52 @@ class LeaseTest : FunSpec({
         runs.transitionRun(run, RunState.RUNNING, RunState.CANCELLED)
         runs.dueForPublish(age) shouldBe emptyList()
     }
+
+    test("a LEASED or RUNNING task without an expiry, as S3 left them, counts as expired") {
+        val run = newRun()
+        queued(run)
+        queued(run, "once")
+        claim(run)
+        val active = running(run, "once")
+        sql.update("UPDATE task_run SET lease_owner = NULL, lease_expires_at = NULL WHERE run_id = ?", run)
+
+        runs.expiredLeases() shouldBe listOf(TaskRef(run, "once"), TaskRef(run, "retry"))
+        shouldThrow<StaleLeaseException> { runs.renew(active, ttl) }
+        runs.reclaimExpired(TaskRef(run, "retry")) shouldBe TaskState.QUEUED
+        runs.reclaimExpired(TaskRef(run, "once")) shouldBe TaskState.FAILED // maxRetries = 0
+    }
+
+    test("complete accepts only SUCCEEDED or FAILED and otherwise writes nothing") {
+        val run = newRun()
+        queued(run)
+        val lease = running(run)
+        val before = logSize(run)
+        val expiry = sql.leaseExpiry(run, "retry")
+
+        for (result in TaskState.entries - TaskState.SUCCEEDED - TaskState.FAILED) {
+            shouldThrow<IllegalArgumentException> { runs.complete(lease, result) }
+        }
+
+        state(run) shouldBe TaskState.RUNNING
+        sql.leaseExpiry(run, "retry") shouldBe expiry
+        logSize(run) shouldBe before
+    }
+
+    test("markPublished applies only while the task is QUEUED") {
+        val run = newRun()
+        val task = TaskRef(run, "retry")
+
+        runs.markPublished(task) // PENDING
+        sql.isPublished(run, "retry") shouldBe false
+
+        queued(run)
+        claim(run)
+        runs.markPublished(task) // LEASED: the worker got there between the publish and the mark
+        sql.isPublished(run, "retry") shouldBe false
+
+        sql.expireLease(run, "retry")
+        runs.reclaimExpired(task)
+        runs.markPublished(task) // QUEUED
+        sql.isPublished(run, "retry") shouldBe true
+    }
 })

@@ -16,8 +16,9 @@ import java.time.Duration
 import javax.sql.DataSource
 
 /**
- * One scheduling pass over every CREATED or RUNNING run. All state lives in Postgres, so a restarted
- * scheduler simply carries on. Moving a task to QUEUED is the handoff to the worker.
+ * One scheduling pass: take back expired leases, advance every CREATED or RUNNING run, then publish the
+ * QUEUED tasks that are due. All state lives in Postgres, so a restarted scheduler simply carries on.
+ * Only the scheduler publishes; a message is a wake-up, and the worker's claim decides.
  */
 class SchedulerTick(
     dataSource: DataSource,
@@ -33,6 +34,7 @@ class SchedulerTick(
 
     /** Not thread-safe: call from one thread. A failure in one run does not stop the others. */
     fun tick() {
+        reclaimExpiredLeases()
         for (run in runs.activeRuns()) {
             try {
                 advance(run)
@@ -40,6 +42,33 @@ class SchedulerTick(
                 log.info("run {} changed under us, will look again next tick: {}", run.id, e.message)
             } catch (e: Exception) {
                 log.error("could not advance run {}", run.id, e)
+            }
+        }
+        publishDueTasks()
+    }
+
+    /** One statement per task, so one that fails does not hold back the others. */
+    private fun reclaimExpiredLeases() {
+        for (task in runs.expiredLeases()) {
+            try {
+                runs.reclaimExpired(task)?.let { state ->
+                    log.warn("lease on task '{}' of run {} expired; now {}", task.taskName, task.runId, state)
+                }
+            } catch (e: Exception) {
+                log.error("could not reclaim task '{}' of run {}", task.taskName, task.runId, e)
+            }
+        }
+    }
+
+    /** Stops at the first failure: Redis is most likely down, and the rest stay due for the next tick. */
+    private fun publishDueTasks() {
+        for (task in runs.dueForPublish(republishAfter)) {
+            try {
+                queue.publish(task)
+                runs.markPublished(task)
+            } catch (e: Exception) {
+                log.warn("could not publish task '{}' of run {}, retrying next tick: {}", task.taskName, task.runId, e.message)
+                return
             }
         }
     }

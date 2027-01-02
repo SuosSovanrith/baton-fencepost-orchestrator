@@ -14,18 +14,18 @@ processes (API, scheduler, worker pool) share one Postgres and one Redis. Do not
 
 ## Tech stack
 JDK 21, Kotlin 2.3.10, Spring Boot 4.1.2, Gradle 9 (Kotlin DSL), Postgres via TimescaleDB, Redis Streams
-(consumer groups: `XREADGROUP` + `XCLAIM`), plain JDBC in `core` (jOOQ optional for lease/claim in S4), Flyway
+(consumer groups: `XREADGROUP` + `XAUTOCLAIM`, Jedis), plain JDBC in `core`, Flyway
 (schema migrations), Spring Data JPA (users/roles in `api` only, S7),
 Kotest 6 + Testcontainers 2 (real Postgres/Redis, no mocks), GitHub Actions, Docker Compose.
 Roles: `ADMIN` (DAGs, users), `OPERATOR` (trigger/retry/cancel), `VIEWER` (read-only); self-issued JWT.
 
 ## Modules (one Gradle multi-module repo)
-- `core`: DAG model + DSL (§14), state rules, persistence, leasing/fencing logic, `PollingLoop`; Postgres test fixtures.
+- `core`: DAG model + DSL (§14), state rules, persistence, leasing/fencing, `TaskQueue` (Redis), `PollingLoop`; test fixtures.
   Library with no Spring dependency. `dag` is pure Kotlin; `persistence` is plain JDBC and depends on `dag`, never back.
 - `definitions`: every pipeline's `DagDefinition` (`Dags.all`). No handlers. Used by scheduler and worker.
 - `api`: control plane. JWT auth, RBAC, DAG registration, status/data endpoints, audit log.
-- `scheduler`: sole migration + sync owner; queues ready tasks and settles runs. Single instance in core scope.
-- `worker`: handlers; claims and executes tasks. Single instance until S4 (advisory lock). `e2e`: tests only.
+- `scheduler`: sole migration + sync owner; reclaims leases, queues and publishes tasks, settles runs. Single instance.
+- `worker`: handlers; claims and executes tasks; any number of instances. `e2e`: tests only.
 
 Entry points follow `dev.baton.<module>.<Module>ApplicationKt` (bootJar `mainClass` is preconfigured).
 
@@ -36,7 +36,7 @@ cp .env.example .env                  # first time only
 docker compose up -d --wait           # TimescaleDB + Redis, waits for healthchecks
 docker compose down                   # add -v to wipe data
 java -jar scheduler/build/libs/scheduler-0.1.0-SNAPSHOT.jar [--baton.trigger=toy-etl]
-java -jar worker/build/libs/worker-0.1.0-SNAPSHOT.jar [--baton.toy.delay=20s]
+java -jar worker/build/libs/worker-0.1.0-SNAPSHOT.jar [--baton.toy.delay=20s]   # run several
 ```
 
 ## Conventions (non-negotiable)
@@ -53,8 +53,8 @@ java -jar worker/build/libs/worker-0.1.0-SNAPSHOT.jar [--baton.toy.delay=20s]
 - All expiry comparisons use Postgres `NOW()`, never a local clock. (split-brain / clock skew)
 - Every task's real write is an UPSERT on a natural key: ingest `(source, timestamp)`, store
   `(source, metric, timestamp)`; transform is a pure function.
-- Every task-result write carries its fencing token; storage rejects a token lower than the highest accepted
-  for that task. Fencing rejects stale writes; upserts prevent duplicate writes. Two mechanisms, two problems.
+- Every task-result write carries its fencing token; storage requires the CURRENT one. Fencing rejects stale writes;
+  upserts prevent duplicates. S4 fences task state only; S6 must fence pipeline data.
 - Each resilience mechanism gets a chaos test (e.g. kill a worker mid-task: another reclaims, no duplicate writes).
 - Integration tests use Testcontainers 2 APIs (artifacts prefixed `testcontainers-`; e.g.
   `org.testcontainers.postgresql.PostgreSQLContainer`, non-generic). Take image tags from
@@ -64,7 +64,7 @@ java -jar worker/build/libs/worker-0.1.0-SNAPSHOT.jar [--baton.toy.delay=20s]
   by (dag, task)). Scheduler/API use only `DagDefinition`. Pipelines are code-defined and synced to Postgres;
   no lambda upload. Each stored version is identified by the SHA-256 of `DagDefinition.canonicalForm()`; runs pin a version.
 - `maxRetries` = retries after the first attempt (attempts = 1 + `maxRetries`), default 0, non-negative.
-- Handlers receive `TaskContext(dagName, taskName)`; S4 adds attempt + fencing token. Handler/definition mismatch
+- Handlers receive `TaskContext(dagName, taskName, attempt, fencingToken)`. Handler/definition mismatch
   fails worker startup; an unknown task at run time is FAILED. Execution is at-least-once.
 
 ## State machines
@@ -78,7 +78,7 @@ DAG run:       CREATED -> RUNNING -> SUCCEEDED
                                   -> CANCELLED         (OPERATOR cancels manually)
                CREATED -> CANCELLED                    (added in S2)
 Lease:         ACTIVE -(heartbeat on time)-> ACTIVE
-               ACTIVE -(heartbeat missed past timeout)-> EXPIRED -> RECLAIMED by a different worker
+               ACTIVE -(heartbeat missed past timeout)-> EXPIRED -> RECLAIMED (LEASED/RUNNING -> QUEUED)
                Each grant carries a monotonically increasing fencing token (zombie worker defence).
 ```
 Rules live in `dev.baton.core.dag` (`TaskTransitions`, `RunTransitions`, `RunOutcome`). Run FAILED vs
