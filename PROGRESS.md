@@ -12,7 +12,7 @@ One slice per session. Commit to `main` only when `./gradlew check` is green.
 | S2 | Postgres schema + persistence + task/DAG-run state transitions (illegal transitions rejected, state survives restart). Two packets: **A** pure rules + V1 migration + `DagRepository.sync`; **B** run lifecycle, guarded transitions, transition log, race + restart tests | §6.1, §6.2, DD-5 | Tests-led (Testcontainers) | Done (gate green) |
 | S3 | Single scheduler + one worker + 3-task DAG end to end. **Phase 1 DoD:** runs end to end, transitions visible in Postgres, survives mid-run restart | §9 Phase 1 | Alongside | Done (gate green; `phase1-done` tagged) |
 | S4 | Redis Streams, multiple workers, leases + heartbeats + fencing tokens (jOOQ/JDBC): stale-token write rejected, expired lease reclaimed | §6.3, DD-5 | Red-green | Done (gate green) |
-| S5 | Retries/backoff, dead-letter handling, worker-kill chaos test. **Phase 2 DoD:** kill a worker mid-task, another completes it, no duplicate writes | §9 Phase 2, §11 | Red-green (chaos test first) | Not started |
+| S5 | Retries/backoff, dead-letter handling, worker-kill chaos test. **Phase 2 DoD:** kill a worker mid-task, another completes it, no duplicate writes | §9 Phase 2, §11 | Red-green (chaos test first) | In progress |
 | S6 | Weather + OpenAQ ingestors, transform, store (TimescaleDB, natural-key UPSERTs), quarantine | §10, §14 | Alongside | Not started |
 | S7 | API: JWT auth, three roles, `@PreAuthorize`, audit log, status + data-serving endpoints (DD-2) | DD-2, §9 Phase 3 | Alongside | Not started |
 | S8 | README (with out-of-scope table), GitHub Actions CI, full-stack Compose, per-endpoint role checks | §8, §9 Phase 3 | n/a | Not started |
@@ -24,8 +24,7 @@ Milestone reviews (independent, Template 3) at the end of S3, S5, S8. Tag after 
 (the S3 commit). Decisions made so far are in `docs/decisions.md`.
 
 ## Next
-S4: run the gate on packet B (branch `s4`), then the two-worker kill check, then merge to `main` (DONE).
-After that, S5 (chaos test first).
+S5 on branch `s5`: packet A (tests, V3 columns) is red; run it, then packet B. Merge to `main` when the gate is green.
 
 ## Later
 Parked ideas and reminders. Do not work on these until pulled into a slice.

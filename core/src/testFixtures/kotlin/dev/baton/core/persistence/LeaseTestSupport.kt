@@ -29,3 +29,12 @@ fun Sql.backdatePublished(runId: UUID, task: String) {
 
 fun Sql.isPublished(runId: UUID, task: String): Boolean =
     long("SELECT count(published_at) FROM task_run $ONE_TASK", runId, task) == 1L
+
+/** Makes a waiting retry due, instead of sleeping out its backoff. */
+fun Sql.expireBackoff(runId: UUID, task: String) {
+    update("UPDATE task_run SET not_before = NOW() - interval '1 second' $ONE_TASK", runId, task)
+}
+
+/** The delay the latest retry was given: not_before minus the time of the move that set it. */
+fun Sql.backoffSeconds(runId: UUID, task: String): Long =
+    long("SELECT EXTRACT(EPOCH FROM (not_before - updated_at))::bigint FROM task_run $ONE_TASK", runId, task)

@@ -38,4 +38,6 @@ data class TransitionLogEntry(
     val at: OffsetDateTime,
     /** Token the move was made under; null for moves without a lease. */
     val fencingToken: Long? = null,
+    /** Why the task left its state: a handler failure or an expired lease. Null for ordinary moves. */
+    val cause: String? = null,
 )

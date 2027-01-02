@@ -35,6 +35,14 @@ import javax.sql.DataSource
  */
 class RunRepository(private val dataSource: DataSource) {
 
+    companion object {
+        /** Longest failure cause stored; the rest is cut off. */
+        const val MAX_CAUSE_LENGTH = 2000
+
+        /** The cause logged when the reaper takes a task back. */
+        const val LEASE_EXPIRED_CAUSE = "lease expired"
+    }
+
     /**
      * Starts a run pinned to the DAG's current stored version: one CREATED run row and one PENDING task row
      * (attempt 1) per task of that version, in one transaction. Creating a run is not a transition and is not logged.
@@ -78,7 +86,13 @@ class RunRepository(private val dataSource: DataSource) {
      * @throws StaleTransitionException another writer moved the task first
      * @throws NotFoundException no such run or task
      */
-    fun transitionTask(runId: UUID, taskName: String, from: TaskState, to: TaskState): TaskRunRecord {
+    fun transitionTask(
+        runId: UUID,
+        taskName: String,
+        from: TaskState,
+        to: TaskState,
+        @Suppress("UNUSED_PARAMETER") retryDelay: Duration = Duration.ZERO, // used from packet B
+    ): TaskRunRecord {
         TaskTransitions.requireLegal(from, to)
         if (TaskTransitions.needsLease(from)) {
             throw LeaseRequiredException("$from -> $to needs a lease: use claim, start, complete or reclaimExpired")
@@ -191,7 +205,11 @@ class RunRepository(private val dataSource: DataSource) {
      * RUNNING -> SUCCEEDED or FAILED under [lease]. Accepted while the token is current, even after the TTL:
      * until the reaper takes the task back, nobody else has been granted it. @throws StaleLeaseException
      */
-    fun complete(lease: Lease, result: TaskState) {
+    fun complete(
+        lease: Lease,
+        result: TaskState,
+        @Suppress("UNUSED_PARAMETER") cause: String? = null, // stored from packet B
+    ) {
         require(result == TaskState.SUCCEEDED || result == TaskState.FAILED) {
             "a task can only complete as SUCCEEDED or FAILED, not $result"
         }

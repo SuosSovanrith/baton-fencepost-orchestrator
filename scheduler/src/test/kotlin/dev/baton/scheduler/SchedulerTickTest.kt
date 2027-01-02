@@ -10,12 +10,15 @@ import dev.baton.core.persistence.RunRepository
 import dev.baton.core.persistence.Sql
 import dev.baton.core.persistence.TaskRef
 import dev.baton.core.persistence.TaskRunRecord
+import dev.baton.core.persistence.backoffSeconds
+import dev.baton.core.persistence.expireBackoff
 import dev.baton.core.persistence.backdatePublished
 import dev.baton.core.persistence.expireLease
 import dev.baton.core.persistence.isPublished
 import dev.baton.core.persistence.TestPostgres
 import dev.baton.core.queue.TestRedis
 import dev.baton.core.queue.drain
+import dev.baton.core.runtime.RetryDelay
 import dev.baton.definitions.Dags
 import io.kotest.core.spec.style.FunSpec
 import io.kotest.matchers.nulls.shouldNotBeNull
@@ -44,7 +47,7 @@ class SchedulerTickTest : FunSpec({
         TestRedis.flush(redis)
     }
 
-    fun newTick() = SchedulerTick(pool, queue)
+    fun newTick(retryDelay: RetryDelay = RetryDelay.DEFAULT) = SchedulerTick(pool, queue, retryDelay = retryDelay)
 
     // left and right are independent roots; join needs both.
     val fork = DagDefinition(
@@ -124,7 +127,7 @@ class SchedulerTickTest : FunSpec({
 
     test("requeues a failed task with a retry left, then dead-letters it and fails the run") {
         val id = newRun(Dags.toyEtl)
-        val tick = newTick()
+        val tick = newTick(RetryDelay(Duration.ZERO, Duration.ZERO))
         tick.tick()
         work(id, "ingest", TaskState.FAILED)
 
@@ -258,6 +261,120 @@ class SchedulerTickTest : FunSpec({
         tick.tick()
 
         runs.getTask(id, "left")!!.state shouldBe TaskState.QUEUED
+    }
+
+    fun claim(runId: UUID, task: String) = runs.claim(runId, task, "test", Duration.ofHours(1))
+
+    test("a retried task cannot be claimed before its backoff has passed") {
+        val id = newRun(Dags.toyEtl)
+        val tick = newTick()
+        tick.tick()
+        work(id, "ingest", TaskState.FAILED)
+        tick.tick()
+        runs.getTask(id, "ingest") shouldBe TaskRunRecord(id, "ingest", TaskState.QUEUED, 2)
+        val logged = runs.transitionLog(id).size
+
+        claim(id, "ingest") shouldBe null
+        runs.transitionLog(id).size shouldBe logged
+
+        sql.expireBackoff(id, "ingest")
+        claim(id, "ingest").shouldNotBeNull()
+    }
+
+    test("a retried task is not published before its backoff has passed, and is once due") {
+        val id = newRun(Dags.toyEtl)
+        val tick = newTick()
+        tick.tick()
+        queue.drain()
+        work(id, "ingest", TaskState.FAILED)
+
+        tick.tick()
+
+        queue.drain() shouldBe emptyList<TaskRef>()
+        sql.isPublished(id, "ingest") shouldBe false
+        sql.expireBackoff(id, "ingest")
+        tick.tick()
+        queue.drain() shouldBe listOf(TaskRef(id, "ingest"))
+    }
+
+    test("the second retry waits twice as long as the first") {
+        val id = newRun(DagDefinition("twice", listOf(TaskDefinition("t", maxRetries = 2))))
+        val tick = newTick()
+        tick.tick()
+        work(id, "t", TaskState.FAILED)
+        tick.tick()
+        claim(id, "t") shouldBe null
+        sql.backoffSeconds(id, "t") shouldBe 5L
+
+        sql.expireBackoff(id, "t")
+        work(id, "t", TaskState.FAILED)
+        tick.tick()
+
+        sql.backoffSeconds(id, "t") shouldBe 10L
+    }
+
+    test("a reclaimed task is claimable at once") {
+        val id = newRun(Dags.toyEtl)
+        val tick = newTick()
+        tick.tick()
+        runs.start(claim(id, "ingest").shouldNotBeNull())
+        sql.expireLease(id, "ingest")
+
+        tick.tick()
+
+        claim(id, "ingest").shouldNotBeNull().attempt shouldBe 2
+    }
+
+    test("a run that is stale or throws leaves the other runs advancing") {
+        // RETURN NULL skips the row, which the repository reports as stale; RAISE is any other failure.
+        for (body in listOf("RETURN NULL;", "RAISE EXCEPTION ''refused by the test'';")) {
+            sql.truncateAll()
+            val broken = newRun(Dags.toyEtl)
+            val healthy = runs.createRun(Dags.toyEtl.name).id
+            sql.update("CREATE FUNCTION break_run() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN $body END'")
+            sql.update(
+                "CREATE TRIGGER break_run BEFORE UPDATE ON dag_run FOR EACH ROW " +
+                        "WHEN (OLD.id = '$broken') EXECUTE FUNCTION break_run()",
+            )
+            try {
+                newTick().tick()
+
+                state(broken) shouldBe RunState.CREATED
+                state(healthy) shouldBe RunState.RUNNING
+                runs.getTask(healthy, "ingest")!!.state shouldBe TaskState.QUEUED
+            } finally {
+                sql.update("DROP TRIGGER break_run ON dag_run")
+                sql.update("DROP FUNCTION break_run()")
+            }
+        }
+    }
+
+    test("a dead-lettered branch lets the other finish, then settles PARTIALLY_FAILED with blocked tasks PENDING") {
+        val branches = DagDefinition(
+            "branches",
+            listOf(
+                TaskDefinition("bad"),
+                TaskDefinition("blocked", dependsOn = listOf("bad")),
+                TaskDefinition("good"),
+                TaskDefinition("after-good", dependsOn = listOf("good")),
+            ),
+        )
+        val id = newRun(branches)
+        val tick = newTick()
+        tick.tick()
+        work(id, "bad", TaskState.FAILED)
+        tick.tick()
+        runs.getTask(id, "bad")!!.state shouldBe TaskState.DEAD_LETTERED
+        state(id) shouldBe RunState.RUNNING
+
+        work(id, "good")
+        tick.tick()
+        state(id) shouldBe RunState.RUNNING
+        work(id, "after-good")
+        tick.tick()
+
+        state(id) shouldBe RunState.PARTIALLY_FAILED
+        runs.getTask(id, "blocked")!!.state shouldBe TaskState.PENDING
     }
 
     test("startup syncs, and creates a run only when a trigger is given") {

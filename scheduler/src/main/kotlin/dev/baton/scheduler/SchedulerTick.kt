@@ -11,6 +11,7 @@ import dev.baton.core.persistence.RunRecord
 import dev.baton.core.persistence.RunRepository
 import dev.baton.core.persistence.StaleTransitionException
 import dev.baton.core.queue.TaskQueue
+import dev.baton.core.runtime.RetryDelay
 import org.slf4j.LoggerFactory
 import java.time.Duration
 import javax.sql.DataSource
@@ -24,6 +25,7 @@ class SchedulerTick(
     dataSource: DataSource,
     private val queue: TaskQueue,
     private val republishAfter: Duration = Duration.ofSeconds(30),
+    @Suppress("unused") private val retryDelay: RetryDelay = RetryDelay.DEFAULT, // used from packet B
 ) {
     private val log = LoggerFactory.getLogger(SchedulerTick::class.java)
     private val dags = DagRepository(dataSource)

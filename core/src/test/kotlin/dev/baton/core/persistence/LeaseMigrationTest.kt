@@ -31,7 +31,7 @@ class LeaseMigrationTest : FunSpec({
             sql.update("UPDATE task_run SET state = 'RUNNING' WHERE run_id = ? AND task_name = 'a'", run)
             sql.update("UPDATE task_run SET state = 'LEASED' WHERE run_id = ? AND task_name = 'b'", run)
 
-            Migrations.migrate(pool) shouldBe 1
+            Migrations.migrate(pool) shouldBe 2 // V2 and V3
 
             val columns = sql.query(
                 "SELECT table_name, column_name, data_type, is_nullable, column_default " +
